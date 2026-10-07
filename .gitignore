@@ -1,0 +1,21 @@
+# Datasets, embeddings, indexes and model weights are rebuilt by scripts, never committed.
+data/
+*.parquet
+*.npy
+*.lance
+models/
+.cache/
+
+# Local config and secrets
+.env
+
+# Python / tooling
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+*.egg-info/
+.DS_Store
+*.log
