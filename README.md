@@ -21,7 +21,7 @@ benchmarks.
 - **Hybrid retrieval**: reciprocal rank fusion (RRF) of the two result lists, an
   optional cross-encoder rerank stage, and metadata filters pushed down into both
   indexes.
-- **Search API**: FastAPI, plus a small web demo page.
+- **Search API**: FastAPI, plus a built-in search UI.
 - **Benchmarks**: latency p50/p95/p99 and QPS under concurrent load, ingestion
   throughput, ANN recall@10 against exact brute force, and nDCG@10 / recall@100 on
   public BEIR datasets for BM25 vs vector vs hybrid (± rerank).
@@ -67,7 +67,7 @@ flowchart LR
         E --> R[RRF fusion<br/>+ metadata filters]
         F --> R
         R --> X[Optional<br/>cross-encoder rerank]
-        X --> API[FastAPI + web demo]
+        X --> API[FastAPI + search UI]
     end
 ```
 
@@ -106,7 +106,7 @@ All numbers below are **targets** until a benchmark script has measured them.
 - [ ] Ingestion: download, normalise, chunk, resumable batch embedding
 - [ ] Vector index + BM25 index
 - [ ] Hybrid search: RRF, metadata filters, cross-encoder rerank
-- [ ] FastAPI search API + web demo
+- [ ] FastAPI search API + search UI
 - [ ] Benchmarks: latency/QPS, ingestion, ANN recall, BEIR relevance
 - [ ] 100k-document quickstart, end to end
 - [ ] Scale to ≥ 1M documents
