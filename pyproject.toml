@@ -18,12 +18,19 @@ dependencies = [
     "pydantic>=2.7",
     "pydantic-settings>=2.5",
     "python-dotenv>=1.0",
+    "prometheus-client>=0.26.0",
+    "opentelemetry-api>=1.46.1",
+    "opentelemetry-sdk>=1.46.1",
+    "pylance>=15.0.0",
 ]
 
 [project.optional-dependencies]
 # Fast batch embedding and reranking on the Apple GPU (MPS) or CUDA. Optional so
 # CI and the default install stay light; enable with `uv sync --extra gpu`.
 gpu = ["sentence-transformers>=3.0", "torch>=2.4"]
+otel = [
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1",
+]
 
 [project.scripts]
 semsearch = "semsearch.cli:app"
@@ -37,8 +44,10 @@ packages = ["src/semsearch"]
 
 [dependency-groups]
 dev = [
+    "mypy>=2.4.1",
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
+    "pytest-cov>=7.1.0",
     "ruff>=0.6",
 ]
 
@@ -57,6 +66,6 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.per-file-ignores]
 # cli.py loads .env before the imports that read settings.
-"src/semsearch/cli.py" = ["E402"]
+"src/semsearch/cli.py" = ["E402", "B008"]
 # fixture text reads better on one line
 "tests/corpus.py" = ["E501"]

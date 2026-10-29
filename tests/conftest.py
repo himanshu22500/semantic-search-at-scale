@@ -4,8 +4,8 @@ no real `claude` CLI. Retrieval runs on a tiny corpus with the hash embedder."""
 from __future__ import annotations
 
 import pytest
-
 from corpus import write_corpus
+
 from semsearch import bm25, vector_index
 from semsearch.collection import Collection
 from semsearch.embed import HashEmbedder
