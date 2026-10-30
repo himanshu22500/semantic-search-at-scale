@@ -8,8 +8,13 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated, Literal
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+# A list read from the environment as `a,b,c` (or a JSON list).
+CommaList = Annotated[list[str], NoDecode]
 
 
 class Settings(BaseSettings):
@@ -33,24 +38,26 @@ class Settings(BaseSettings):
     embed_threads: int = 4
 
     # Chunking: word windows, so a chunk fits the model's 512-token limit.
-    chunk_words: int = 256
-    chunk_overlap: int = 32
+    chunk_words: int = Field(256, ge=8, le=2048)
+    chunk_overlap: int = Field(32, ge=0)
     # Chunks per checkpointed embedding shard (the unit of resume).
-    shard_size: int = 16384
+    shard_size: int = Field(16384, ge=1)
 
     # Reranking (optional stage after fusion).
     rerank_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
     rerank_backend: str = "auto"  # auto | sentence-transformers | fastembed
 
     # Vector index (LanceDB). `index_type` is one of LanceDB's ANN types.
-    index_type: str = "IVF_PQ"
-    nprobes: int = 20
-    refine_factor: int = 4
+    index_type: Literal["IVF_PQ", "IVF_HNSW_SQ", "IVF_SQ", "IVF_RQ", "IVF_FLAT"] = (
+        "IVF_PQ"
+    )
+    nprobes: int = Field(20, ge=1)
+    refine_factor: int = Field(4, ge=0)
 
     # Query path defaults.
-    candidates: int = 100  # per retriever, before fusion
-    rrf_k: int = 60
-    rerank_depth: int = 50
+    candidates: int = Field(100, ge=1, le=2000)  # per retriever, before fusion
+    rrf_k: int = Field(60, ge=0)
+    rerank_depth: int = Field(50, ge=1, le=500)
 
     # Optional LLM steps (query rewriting, LLM-as-judge) via headless Claude Code.
     llm_model: str = "claude-code:claude-opus-5-5"
@@ -60,7 +67,56 @@ class Settings(BaseSettings):
     # API server.
     collection: str = "msmarco-100k"
     host: str = "127.0.0.1"
-    port: int = 8000
+    port: int = Field(8000, ge=1, le=65535)
+    # Auth: API keys accepted in `X-API-Key` or `Authorization: Bearer`.
+    # Empty = auth off (a warning is logged at start-up). Admin keys may also
+    # upsert and delete documents.
+    api_keys: CommaList = Field(default_factory=list)
+    admin_api_keys: CommaList = Field(default_factory=list)
+    # Token-bucket rate limit per API key (or client IP); 0 = off.
+    rate_limit_rps: float = Field(50.0, ge=0)
+    rate_limit_burst: int = Field(100, ge=1)
+    # CORS: allowed origins; empty = no CORS headers (same-origin only).
+    cors_origins: CommaList = Field(default_factory=list)
+    # Request limits and timeouts.
+    max_body_bytes: int = Field(1_048_576, ge=1024)
+    request_timeout_s: float = Field(10.0, gt=0)
+    search_workers: int = Field(8, ge=1, le=256)  # concurrent searches
+    shutdown_grace_s: float = Field(10.0, ge=0)
+    # Observability.
+    log_level: Literal["debug", "info", "warning", "error"] = "info"
+    log_json: bool = True
+    trace_exporter: Literal["none", "console", "otlp"] = "none"
+
+    @field_validator("api_keys", "admin_api_keys", "cors_origins", mode="before")
+    @classmethod
+    def _comma_list(cls, value):
+        """`a,b,c` in the environment, a list in code."""
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            value = value.strip()
+            if value.startswith("["):
+                import json
+
+                return json.loads(value)
+            return [v.strip() for v in value.split(",") if v.strip()]
+        return value
+
+    @field_validator("embed_backend")
+    @classmethod
+    def _backend(cls, value: str) -> str:
+        allowed = {"auto", "sentence-transformers", "fastembed", "hash"}
+        if value not in allowed:
+            raise ValueError(f"embed_backend must be one of {sorted(allowed)}")
+        return value
+
+    @field_validator("llm_model")
+    @classmethod
+    def _no_fable(cls, value: str) -> str:
+        if "fable" in value.lower():
+            raise ValueError("Fable models are not used by this project")
+        return value
 
 
 @lru_cache(maxsize=1)
