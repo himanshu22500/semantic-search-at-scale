@@ -27,6 +27,25 @@ import pyarrow.parquet as pq
 
 from semsearch.datasets import collection_dir
 
+# Version of the on-disk index layout (LanceDB table columns, tantivy schema).
+# Bump it whenever either changes; an index built with another version refuses
+# to open and says to run `semsearch reindex`, which migrates it.
+#   1: chunk rows with content_hash; doc_id scalar index; incremental updates.
+SCHEMA_VERSION = 1
+
+
+class SchemaVersionError(RuntimeError):
+    """An index was built with a different schema version."""
+
+
+def check_schema(manifest: dict | None, what: str, name: str) -> None:
+    found = (manifest or {}).get("schema_version")
+    if found != SCHEMA_VERSION:
+        raise SchemaVersionError(
+            f"{name}: {what} index has schema version {found}, this build needs "
+            f"{SCHEMA_VERSION}; run `semsearch reindex {name}`"
+        )
+
 
 def write_json(path: Path, data: dict) -> None:
     """Write atomically: a crash mid-write never leaves half a manifest."""

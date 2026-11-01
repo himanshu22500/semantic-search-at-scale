@@ -10,8 +10,17 @@ from __future__ import annotations
 import re
 import shutil
 import time
+from collections.abc import Iterable, Iterator
 
-from semsearch.collection import Collection, write_json
+import pyarrow as pa
+
+from semsearch.collection import (
+    SCHEMA_VERSION,
+    Collection,
+    check_schema,
+    read_json,
+    write_json,
+)
 from semsearch.filters import Filters, to_tantivy
 from semsearch.hits import FIELDS, Hit
 
@@ -32,17 +41,12 @@ def _schema():
     return builder.build()
 
 
-def build(collection: Collection, *, heap_mb: int = 256, threads: int = 2) -> dict:
+def add_rows(writer, tables: Iterable[pa.Table]) -> int:
+    """Add chunk rows (any table with the ``FIELDS`` columns) to a writer."""
     import tantivy
 
-    if collection.bm25_dir.exists():
-        shutil.rmtree(collection.bm25_dir)
-    collection.bm25_dir.mkdir(parents=True)
-    index = tantivy.Index(_schema(), path=str(collection.bm25_dir))
-    writer = index.writer(heap_size=heap_mb * 1_000_000, num_threads=threads)
-    started = time.perf_counter()
     n = 0
-    for table in collection.iter_chunks(list(FIELDS)):
+    for table in tables:
         columns = table.to_pydict()
         for i in range(table.num_rows):
             writer.add_document(
@@ -57,10 +61,34 @@ def build(collection: Collection, *, heap_mb: int = 256, threads: int = 2) -> di
                 )
             )
             n += 1
+    return n
+
+
+def build(
+    collection: Collection,
+    *,
+    heap_mb: int = 256,
+    threads: int = 2,
+    rows: Iterator[pa.Table] | None = None,
+) -> dict:
+    """Build the index from the chunk shards, or from ``rows`` (``reindex``
+    passes the LanceDB table's rows: the system of record after updates)."""
+    import tantivy
+
+    if collection.bm25_dir.exists():
+        shutil.rmtree(collection.bm25_dir)
+    collection.bm25_dir.mkdir(parents=True)
+    index = tantivy.Index(_schema(), path=str(collection.bm25_dir))
+    writer = index.writer(heap_size=heap_mb * 1_000_000, num_threads=threads)
+    started = time.perf_counter()
+    n = add_rows(
+        writer, rows if rows is not None else collection.iter_chunks(list(FIELDS))
+    )
     writer.commit()
     writer.wait_merging_threads()
     seconds = time.perf_counter() - started
     manifest = {
+        "schema_version": SCHEMA_VERSION,
         "docs": n,
         "seconds": round(seconds, 2),
         "docs_per_sec": round(n / seconds, 1) if seconds else 0.0,
@@ -83,9 +111,18 @@ class BM25Index:
         import tantivy
 
         self.collection = collection
+        check_schema(read_json(collection.bm25_json), "bm25", collection.name)
         self.index = tantivy.Index.open(str(collection.bm25_dir))
         self.schema = self.index.schema
         self.searcher = self.index.searcher()
+
+    def refresh(self) -> None:
+        """See commits made since the index was opened (upserts, deletes)."""
+        self.index.reload()
+        self.searcher = self.index.searcher()
+
+    def count(self) -> int:
+        return int(self.searcher.num_docs)
 
     def search(
         self, query: str, k: int = 10, *, filters: Filters | None = None
