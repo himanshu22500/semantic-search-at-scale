@@ -16,6 +16,7 @@ from semsearch.embed import Embedder
 from semsearch.filters import Filters
 from semsearch.fusion import rrf
 from semsearch.hits import Hit, dedupe_docs
+from semsearch.observability import SEARCHES, Stages
 from semsearch.rerank import Reranker
 from semsearch.vector_index import VectorIndex
 
@@ -25,6 +26,7 @@ MODES = ("bm25", "vector", "hybrid")
 @dataclass
 class SearchParams:
     k: int = 10
+    offset: int = 0  # pagination: skip this many results
     mode: str = "hybrid"
     rerank: bool = False
     filters: Filters | None = None
@@ -49,25 +51,6 @@ class SearchResult:
         }
 
 
-class _Timer:
-    def __init__(self) -> None:
-        self.timings: dict[str, float] = {}
-
-    def __call__(self, name: str):
-        timer = self
-
-        class _Span:
-            def __enter__(self):
-                self.start = time.perf_counter()
-
-            def __exit__(self, *exc):
-                timer.timings[name] = round(
-                    (time.perf_counter() - self.start) * 1000, 3
-                )
-
-        return _Span()
-
-
 class SearchEngine:
     def __init__(
         self,
@@ -85,16 +68,24 @@ class SearchEngine:
         # BM25 and the vector search run side by side in hybrid mode.
         self._pool = ThreadPoolExecutor(max_workers=2) if parallel else None
 
+    def refresh(self) -> None:
+        """Pick up index writes (upserts, deletes) made since opening."""
+        self.bm25.refresh()
+        if self.vector is not None:
+            self.vector.refresh()
+
     def close(self) -> None:
         if self._pool:
             self._pool.shutdown(wait=False)
 
-    def _vector_hits(self, query: str, params: SearchParams, depth: int, timer):
+    def _vector_hits(
+        self, query: str, params: SearchParams, depth: int, stages: Stages
+    ) -> list[Hit]:
         if self.vector is None or self.embedder is None:
             raise RuntimeError("vector search needs an embedder")
-        with timer("embed"):
+        with stages.stage("embed"):
             vector = self.embedder.embed_queries([query])[0]
-        with timer("vector"):
+        with stages.stage("ann"):
             return self.vector.search(
                 vector,
                 depth,
@@ -104,41 +95,45 @@ class SearchEngine:
                 exact=params.exact,
             )
 
-    def _bm25_hits(self, query: str, params: SearchParams, depth: int, timer):
-        with timer("bm25"):
+    def _bm25_hits(
+        self, query: str, params: SearchParams, depth: int, stages: Stages
+    ) -> list[Hit]:
+        with stages.stage("bm25"):
             return self.bm25.search(query, depth, filters=params.filters)
 
     def search(self, query: str, params: SearchParams | None = None) -> SearchResult:
         params = params or SearchParams()
         if params.mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
-        timer = _Timer()
+        stages = Stages()
         started = time.perf_counter()
-        # How deep each retriever goes: enough for fusion and the rerank stage,
-        # and for k distinct documents when chunks are grouped.
-        depth = max(params.k, params.candidates)
+        # How deep each retriever goes: enough for fusion, the rerank stage and
+        # the requested page (and for k distinct documents when chunks are
+        # grouped).
+        wanted = params.offset + params.k
+        depth = max(wanted, params.candidates)
         if params.rerank:
             depth = max(depth, params.rerank_depth)
 
         if params.mode == "bm25":
-            hits = self._bm25_hits(query, params, depth, timer)
+            hits = self._bm25_hits(query, params, depth, stages)
         elif params.mode == "vector":
-            hits = self._vector_hits(query, params, depth, timer)
+            hits = self._vector_hits(query, params, depth, stages)
         else:
             if self._pool:
                 bm25_future = self._pool.submit(
-                    self._bm25_hits, query, params, depth, timer
+                    self._bm25_hits, query, params, depth, stages
                 )
-                vector_hits = self._vector_hits(query, params, depth, timer)
+                vector_hits = self._vector_hits(query, params, depth, stages)
                 bm25_hits = bm25_future.result()
             else:
-                bm25_hits = self._bm25_hits(query, params, depth, timer)
-                vector_hits = self._vector_hits(query, params, depth, timer)
-            with timer("fusion"):
+                bm25_hits = self._bm25_hits(query, params, depth, stages)
+                vector_hits = self._vector_hits(query, params, depth, stages)
+            with stages.stage("fuse"):
                 hits = rrf({"bm25": bm25_hits, "vector": vector_hits}, k=params.rrf_k)
 
         if params.rerank and self.reranker is not None and hits:
-            with timer("rerank"):
+            with stages.stage("rerank"):
                 head = hits[: params.rerank_depth]
                 scores = self.reranker.score(query, [h.text for h in head])
                 for hit, score in zip(head, scores, strict=True):
@@ -150,8 +145,10 @@ class SearchEngine:
                 hits = head + hits[params.rerank_depth :]
         if params.group_by_doc:
             hits = dedupe_docs(hits)
-        timer.timings["total"] = round((time.perf_counter() - started) * 1000, 3)
-        return SearchResult(hits=hits[: params.k], timings_ms=timer.timings)
+        stages.timings_ms["total"] = round((time.perf_counter() - started) * 1000, 3)
+        SEARCHES.labels(mode=params.mode, rerank=str(params.rerank).lower()).inc()
+        page = hits[params.offset : params.offset + params.k]
+        return SearchResult(hits=page, timings_ms=stages.timings_ms)
 
 
 def open_engine(
