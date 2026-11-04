@@ -187,13 +187,17 @@ def embed(
     max_rate: float = 0.0,
     limit_shards: int | None = None,
     force: bool = False,
+    reuse_from: list[Collection] = (),  # type: ignore[assignment]
     progress: Callable[[ShardStat, int, int, float], None] | None = None,
 ) -> dict:
     """Embed every chunk shard that isn't embedded yet; resumable.
 
     ``max_rate`` (chunks/s, 0 = unlimited) throttles the job on a shared
     machine. ``limit_shards`` stops after that many new shards (for tests and
-    for chopping a long run into pieces).
+    for chopping a long run into pieces). ``reuse_from``: collections whose
+    embedding shards are hard-linked instead of recomputed when their chunk
+    shard is identical and they used the same model (``msmarco-1m`` is a
+    prefix of ``msmarco-full``, so its shards are reused, not re-embedded).
     """
     names = collection.shard_names()
     chunks_manifest = read_json(collection.chunks_json) or {}
@@ -229,6 +233,17 @@ def embed(
     done_before = sum(manifest["shards"][n]["n"] for n in manifest["shards"])
     total = sum(sizes.values()) or done_before
     for name in todo:
+        donor = _reusable(collection, name, embedder.name, reuse_from)
+        if donor is not None:
+            target = collection.emb_shard(name)
+            target.unlink(missing_ok=True)
+            os.link(donor.emb_shard(name), target)
+            entry = dict(read_json(donor.embeddings_json)["shards"][name])
+            manifest["shards"][name] = {**entry, "reused_from": donor.name}
+            manifest.update(_totals(manifest, chunks_manifest))
+            write_json(collection.embeddings_json, manifest)
+            done_before += entry["n"]
+            continue
         wall_started = time.perf_counter()
         table = pq.read_table(collection.chunk_shard(name), columns=["title", "text"])
         texts = [
@@ -269,16 +284,45 @@ def embed(
     return manifest
 
 
+def _reusable(
+    collection: Collection, shard: str, model: str, donors: list[Collection]
+) -> Collection | None:
+    """A donor collection that already embedded an identical chunk shard."""
+    if not donors:
+        return None
+    mine = pq.read_table(
+        collection.chunk_shard(shard), columns=["doc_id", "title", "text"]
+    )
+    for donor in donors:
+        manifest = read_json(donor.embeddings_json) or {}
+        if manifest.get("model") != model or shard not in manifest.get("shards", {}):
+            continue
+        if not (donor.emb_shard(shard).exists() and donor.chunk_shard(shard).exists()):
+            continue
+        theirs = pq.read_table(
+            donor.chunk_shard(shard), columns=["doc_id", "title", "text"]
+        )
+        if theirs.equals(mine):
+            return donor
+    return None
+
+
 def _totals(manifest: dict, chunks_manifest: dict) -> dict:
-    n = sum(s["n"] for s in manifest["shards"].values())
-    seconds = sum(s["seconds"] for s in manifest["shards"].values())
-    wall = sum(s.get("wall", s["seconds"]) for s in manifest["shards"].values())
+    shards = manifest["shards"].values()
+    n_all = sum(s["n"] for s in shards)
+    # Throughput counts what was embedded here; reused shards were measured in
+    # the collection that embedded them.
+    own = [s for s in shards if "reused_from" not in s]
+    n = sum(s["n"] for s in own)
+    seconds = sum(s["seconds"] for s in own)
+    wall = sum(s.get("wall", s["seconds"]) for s in own)
     n_chunks = chunks_manifest.get("n_chunks") or n
     n_docs = chunks_manifest.get("n_docs") or n
     # documents/s counts source documents, pro rata for a partial run
     docs = n_docs * (n / n_chunks) if n_chunks else 0
     return {
-        "n_embedded": n,
+        "n_embedded": n_all,
+        "n_reused": n_all - n,
         "embed_seconds": round(seconds, 3),
         "chunks_per_sec": round(n / seconds, 1) if seconds else 0.0,
         "docs_per_sec": round(docs / seconds, 1) if seconds else 0.0,

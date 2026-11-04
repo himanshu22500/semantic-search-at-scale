@@ -10,8 +10,8 @@ Every collection is written to ``<data_dir>/collections/<name>/``:
 Collections:
 
 - ``scifact``, ``nfcorpus``, ``fiqa``: BEIR test sets, for relevance benchmarks.
-- ``msmarco-<N>`` (e.g. ``msmarco-100k``, ``msmarco-1m``): the first ``N``
-  passages of the 8.8M-passage MS MARCO collection, for scale. Only the parquet
+- ``msmarco-<N>`` (e.g. ``msmarco-100k``, ``msmarco-1m``) and ``msmarco-full``:
+  the first ``N`` (or all 8,841,823) passages of MS MARCO, for scale. Only the parquet
   row groups that hold those passages are downloaded, through HTTP range reads,
   and each is cached on disk so an interrupted download resumes. Dev queries are
   kept when every passage judged relevant for them is inside the subset.
@@ -28,6 +28,7 @@ from pathlib import Path
 
 import httpx
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 HF = "https://huggingface.co/datasets"
@@ -74,7 +75,8 @@ MSMARCO = DatasetInfo(
     "https://microsoft.github.io/msmarco/",
 )
 
-_MSMARCO_NAME = re.compile(r"^msmarco-(\d+)([km]?)$")
+_MSMARCO_NAME = re.compile(r"^msmarco-(?:(\d+)([km]?)|(full))$")
+MSMARCO_PASSAGES = 8_841_823
 
 
 def known(name: str) -> bool:
@@ -85,6 +87,8 @@ def msmarco_size(name: str) -> int | None:
     found = _MSMARCO_NAME.match(name)
     if not found:
         return None
+    if found.group(3):
+        return MSMARCO_PASSAGES
     number, unit = int(found.group(1)), found.group(2)
     return number * {"": 1, "k": 1_000, "m": 1_000_000}[unit]
 
@@ -216,8 +220,8 @@ def _corpus_table(table: pa.Table, source: str) -> pa.Table:
     return pa.table(
         {
             "doc_id": table.column("_id").cast(pa.string()),
-            "title": pa.compute.fill_null(title, ""),
-            "text": pa.compute.fill_null(table.column("text").cast(pa.string()), ""),
+            "title": pc.fill_null(title, ""),
+            "text": pc.fill_null(table.column("text").cast(pa.string()), ""),
             "source": pa.array([source] * n, pa.string()),
         }
     )
