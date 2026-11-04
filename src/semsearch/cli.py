@@ -48,6 +48,9 @@ def ingest(
     max_rate: float = typer.Option(0.0, help="throttle: max chunks/s (0 = no cap)"),
     limit_shards: int = typer.Option(None, help="stop after this many new shards"),
     force: bool = typer.Option(False, help="re-chunk and re-embed from scratch"),
+    reuse_from: str = typer.Option(
+        None, help="comma-separated collections whose identical shards to reuse"
+    ),
 ) -> None:
     """Normalise, chunk and embed a collection, in resumable shards."""
     from semsearch.embed import load_embedder
@@ -94,6 +97,7 @@ def ingest(
         max_rate=max_rate,
         limit_shards=limit_shards,
         force=force,
+        reuse_from=[_collection(n.strip()) for n in (reuse_from or "").split(",") if n],
         progress=progress,
     )
     typer.echo(
@@ -152,6 +156,7 @@ def build(name: str, max_rate: float = typer.Option(0.0)) -> None:
         max_rate=max_rate,
         limit_shards=None,
         force=False,
+        reuse_from=None,
     )
     index(
         name,
@@ -224,7 +229,7 @@ def serve(
     rerank: bool = typer.Option(True, help="load the cross-encoder at start-up"),
     workers: int = typer.Option(1),
 ) -> None:
-    """Run the FastAPI search API and the web demo."""
+    """Run the FastAPI search API and the search UI."""
     import os
 
     import uvicorn
@@ -239,6 +244,73 @@ def serve(
         port=port or settings.port,
         workers=workers,
         log_level="warning",
+        access_log=False,  # the app writes structured JSON access logs
+        timeout_graceful_shutdown=int(settings.shutdown_grace_s),
+        limit_concurrency=max(64, settings.search_workers * 16),
+    )
+
+
+def _read_docs(path: Path) -> list[dict]:
+    """Documents from a JSONL file: one ``{"doc_id", "text", ...}`` per line."""
+    docs = []
+    with path.open() as fh:
+        for line in fh:
+            if line.strip():
+                docs.append(json.loads(line))
+    return docs
+
+
+@app.command()
+def upsert(
+    name: str,
+    path: Path = typer.Argument(..., help="JSONL: doc_id, text, title?, source?"),
+    batch: int = typer.Option(1000, help="documents per write"),
+) -> None:
+    """Insert or replace documents in a built collection (idempotent)."""
+    from semsearch.search import open_engine
+    from semsearch.updates import upsert_documents
+
+    collection = _collection(name)
+    engine = open_engine(collection)
+    docs = _read_docs(path)
+    totals: dict[str, float] = {}
+    for start in range(0, len(docs), batch):
+        result = upsert_documents(
+            collection, docs[start : start + batch], engine.embedder
+        )
+        for key, value in result.items():
+            totals[key] = totals.get(key, 0) + value
+    typer.echo(json.dumps(totals))
+
+
+@app.command()
+def delete(
+    name: str,
+    doc_ids: list[str] = typer.Argument(None, help="doc ids to delete"),
+    from_file: Path = typer.Option(None, help="file with one doc id per line"),
+) -> None:
+    """Delete documents (every chunk of them) from a built collection."""
+    from semsearch.updates import delete_documents
+
+    ids = list(doc_ids or [])
+    if from_file:
+        ids += [line.strip() for line in from_file.read_text().splitlines()]
+    typer.echo(json.dumps(delete_documents(_collection(name), ids)))
+
+
+@app.command()
+def reindex(
+    name: str,
+    index_type: str = typer.Option(None, help="change the ANN index type"),
+    bm25_only: bool = typer.Option(False, help="only rebuild the BM25 index"),
+) -> None:
+    """Migrate the index schema and rebuild BM25 + ANN from the vector table."""
+    from semsearch.updates import reindex as run_reindex
+
+    typer.echo(
+        json.dumps(
+            run_reindex(_collection(name), index_type=index_type, bm25_only=bm25_only)
+        )
     )
 
 
