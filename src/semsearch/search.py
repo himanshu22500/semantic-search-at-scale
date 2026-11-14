@@ -169,7 +169,7 @@ def open_engine(
     if with_vectors:
         manifest = read_json(collection.embeddings_json) or {}
         model = manifest.get("model", settings.embed_model)
-        backend = "hash" if model.startswith("hash-") else settings.embed_backend
+        backend = "hash" if model.startswith("hash-") else settings.query_embed_backend
         embedder = load_embedder(
             model,
             backend=backend,

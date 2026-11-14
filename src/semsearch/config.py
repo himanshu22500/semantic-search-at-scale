@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     embed_model: str = "BAAI/bge-small-en-v1.5"
     embed_backend: str = "auto"  # auto | sentence-transformers | fastembed | hash
     embed_device: str = "auto"  # auto | mps | cuda | cpu
+    # Online query embedding. ONNX on the CPU by default: one short query is
+    # milliseconds there, the GPU stays free for bulk ingestion, and the
+    # vectors match the GPU-built corpus (cosine >= 0.99999, docs/decisions.md).
+    query_embed_backend: str = "fastembed"
     embed_batch_size: int = 128
     # CPU threads for ONNX inference (fastembed); 0 = let the runtime decide.
     embed_threads: int = 4
@@ -45,7 +49,7 @@ class Settings(BaseSettings):
 
     # Reranking (optional stage after fusion).
     rerank_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-    rerank_backend: str = "auto"  # auto | sentence-transformers | fastembed
+    rerank_backend: str = "fastembed"  # fastembed (CPU) | sentence-transformers
 
     # Vector index (LanceDB). `index_type` is one of LanceDB's ANN types.
     index_type: Literal["IVF_PQ", "IVF_HNSW_SQ", "IVF_SQ", "IVF_RQ", "IVF_FLAT"] = (
@@ -103,7 +107,7 @@ class Settings(BaseSettings):
             return [v.strip() for v in value.split(",") if v.strip()]
         return value
 
-    @field_validator("embed_backend")
+    @field_validator("embed_backend", "query_embed_backend")
     @classmethod
     def _backend(cls, value: str) -> str:
         allowed = {"auto", "sentence-transformers", "fastembed", "hash"}
