@@ -74,7 +74,7 @@ def _labels(structured: dict | None, ids: Sequence[str]) -> dict[str, int]:
         if not isinstance(item, dict) or str(item.get("id")) not in labels:
             continue
         try:
-            grade = int(item.get("relevance"))
+            grade = int(item.get("relevance", 0))
         except (TypeError, ValueError):
             continue
         labels[str(item["id"])] = min(2, max(0, grade))

@@ -42,13 +42,19 @@ def download(name: str) -> None:
 @app.command()
 def ingest(
     name: str,
-    backend: str = typer.Option(None, help="sentence-transformers | fastembed | hash"),
-    model: str = typer.Option(None, help="embedding model (default from settings)"),
-    batch_size: int = typer.Option(None, help="embedding batch size"),
+    backend: str | None = typer.Option(
+        None, help="sentence-transformers | fastembed | hash"
+    ),
+    model: str | None = typer.Option(
+        None, help="embedding model (default from settings)"
+    ),
+    batch_size: int | None = typer.Option(None, help="embedding batch size"),
     max_rate: float = typer.Option(0.0, help="throttle: max chunks/s (0 = no cap)"),
-    limit_shards: int = typer.Option(None, help="stop after this many new shards"),
+    limit_shards: int | None = typer.Option(
+        None, help="stop after this many new shards"
+    ),
     force: bool = typer.Option(False, help="re-chunk and re-embed from scratch"),
-    reuse_from: str = typer.Option(
+    reuse_from: str | None = typer.Option(
         None, help="comma-separated collections whose identical shards to reuse"
     ),
 ) -> None:
@@ -110,9 +116,11 @@ def ingest(
 @app.command()
 def index(
     name: str,
-    index_type: str = typer.Option(None, help="IVF_PQ | IVF_HNSW_SQ | IVF_SQ | ..."),
-    partitions: int = typer.Option(None, help="IVF partitions (default √n)"),
-    sub_vectors: int = typer.Option(None, help="PQ sub-vectors (default dim/8)"),
+    index_type: str | None = typer.Option(
+        None, help="IVF_PQ | IVF_HNSW_SQ | IVF_SQ | ..."
+    ),
+    partitions: int | None = typer.Option(None, help="IVF partitions (default √n)"),
+    sub_vectors: int | None = typer.Option(None, help="PQ sub-vectors (default dim/8)"),
     vector: bool = typer.Option(True, help="build the vector index"),
     bm25: bool = typer.Option(True, help="build the BM25 index"),
 ) -> None:
@@ -175,9 +183,9 @@ def search(
     mode: str = typer.Option("hybrid", help="bm25 | vector | hybrid"),
     k: int = typer.Option(10),
     rerank: bool = typer.Option(False, help="cross-encoder rerank of the top 50"),
-    source: str = typer.Option(None, help="filter: comma-separated sources"),
-    min_words: int = typer.Option(None),
-    max_words: int = typer.Option(None),
+    source: str | None = typer.Option(None, help="filter: comma-separated sources"),
+    min_words: int | None = typer.Option(None),
+    max_words: int | None = typer.Option(None),
     rewrite: bool = typer.Option(False, help="rewrite the query with Claude first"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -223,9 +231,9 @@ def info(name: str) -> None:
 
 @app.command()
 def serve(
-    collection: str = typer.Option(None, help="collection to serve"),
-    host: str = typer.Option(None),
-    port: int = typer.Option(None),
+    collection: str | None = typer.Option(None, help="collection to serve"),
+    host: str | None = typer.Option(None),
+    port: int | None = typer.Option(None),
     rerank: bool = typer.Option(True, help="load the cross-encoder at start-up"),
     workers: int = typer.Option(1),
 ) -> None:
@@ -287,7 +295,7 @@ def upsert(
 def delete(
     name: str,
     doc_ids: list[str] = typer.Argument(None, help="doc ids to delete"),
-    from_file: Path = typer.Option(None, help="file with one doc id per line"),
+    from_file: Path | None = typer.Option(None, help="file with one doc id per line"),
 ) -> None:
     """Delete documents (every chunk of them) from a built collection."""
     from semsearch.updates import delete_documents
@@ -301,7 +309,7 @@ def delete(
 @app.command()
 def reindex(
     name: str,
-    index_type: str = typer.Option(None, help="change the ANN index type"),
+    index_type: str | None = typer.Option(None, help="change the ANN index type"),
     bm25_only: bool = typer.Option(False, help="only rebuild the BM25 index"),
 ) -> None:
     """Migrate the index schema and rebuild BM25 + ANN from the vector table."""
@@ -336,7 +344,9 @@ def bench_ingest(name: str) -> None:
 def bench_relevance(
     name: str,
     modes: str = typer.Option("bm25,vector,hybrid,hybrid+rerank"),
-    max_queries: int = typer.Option(None, help="evaluate only the first N queries"),
+    max_queries: int | None = typer.Option(
+        None, help="evaluate only the first N queries"
+    ),
 ) -> None:
     """nDCG@10 / recall@100 / MRR@10 on the collection's qrels, per mode."""
     from semsearch.bench.relevance import run_relevance
@@ -379,11 +389,13 @@ def bench_recall(
 @bench_app.command("load")
 def bench_load(
     url: str = typer.Option("http://127.0.0.1:8000"),
-    collection: str = typer.Option(None, help="queries come from this collection"),
+    collection: str | None = typer.Option(
+        None, help="queries come from this collection"
+    ),
     modes: str = typer.Option("bm25,vector,hybrid,hybrid+rerank"),
     concurrency: str = typer.Option("1,8,32"),
     duration: float = typer.Option(20.0, help="seconds per (mode, concurrency)"),
-    label: str = typer.Option(None, help="results file suffix"),
+    label: str | None = typer.Option(None, help="results file suffix"),
 ) -> None:
     """Latency p50/p95/p99 and QPS against a running `semsearch serve`."""
     from semsearch.bench.load import run_load

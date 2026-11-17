@@ -162,7 +162,7 @@ def upsert_documents(
         if [c["content_hash"] for c in chunks]
         != [h for _, h in sorted(old_hashes.get(doc_id, []))]
     }
-    result = {
+    result: dict[str, float] = {
         "upserted": len(changed),
         "unchanged": len(incoming) - len(changed),
         "chunks_added": 0,

@@ -108,7 +108,10 @@ class SentenceTransformerEmbedder:
             # quality is unchanged at the precision cosine scores need.
             self.model = self.model.half()
         self.name = model_name
-        self.dim = int(self.model.get_sentence_embedding_dimension())
+        get_dim = getattr(self.model, "get_embedding_dimension", None) or (
+            self.model.get_sentence_embedding_dimension
+        )
+        self.dim = int(get_dim() or 0)
         self.batch_size = batch_size
         self._query_prefix = query_prefix(model_name)
         self._passage_prefix = passage_prefix(model_name)

@@ -18,7 +18,7 @@ from __future__ import annotations
 import os
 import platform
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -187,7 +187,7 @@ def embed(
     max_rate: float = 0.0,
     limit_shards: int | None = None,
     force: bool = False,
-    reuse_from: list[Collection] = (),  # type: ignore[assignment]
+    reuse_from: Sequence[Collection] = (),
     progress: Callable[[ShardStat, int, int, float], None] | None = None,
 ) -> dict:
     """Embed every chunk shard that isn't embedded yet; resumable.
@@ -238,7 +238,7 @@ def embed(
             target = collection.emb_shard(name)
             target.unlink(missing_ok=True)
             os.link(donor.emb_shard(name), target)
-            entry = dict(read_json(donor.embeddings_json)["shards"][name])
+            entry = dict((read_json(donor.embeddings_json) or {})["shards"][name])
             manifest["shards"][name] = {**entry, "reused_from": donor.name}
             manifest.update(_totals(manifest, chunks_manifest))
             write_json(collection.embeddings_json, manifest)
@@ -285,7 +285,7 @@ def embed(
 
 
 def _reusable(
-    collection: Collection, shard: str, model: str, donors: list[Collection]
+    collection: Collection, shard: str, model: str, donors: Sequence[Collection]
 ) -> Collection | None:
     """A donor collection that already embedded an identical chunk shard."""
     if not donors:

@@ -109,9 +109,11 @@ def configure_tracing(exporter: str = "none", service_name: str = "semsearch") -
     from opentelemetry.sdk.trace.export import (
         BatchSpanProcessor,
         ConsoleSpanExporter,
+        SpanExporter,
     )
 
     provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
+    span_exporter: SpanExporter
     if exporter == "console":
         span_exporter = ConsoleSpanExporter()
     elif exporter == "otlp":
