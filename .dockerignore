@@ -1,0 +1,45 @@
+# The image is built from pyproject.toml, uv.lock, README.md and src/ only.
+# Everything below is kept out of the build context.
+
+# VCS and CI
+.git
+.gitignore
+.github
+
+# Local environments, caches and build output
+.venv
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+.coverage.*
+coverage.xml
+htmlcov
+dist
+build
+*.egg-info
+.DS_Store
+
+# Data, embeddings, indexes and model weights (they live on the /data volume)
+data
+models
+.cache
+*.parquet
+*.npy
+*.lance
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+
+# Not needed in the image
+tests
+docs
+scripts
+Dockerfile
+.dockerignore
+docker-compose.yml
+deploy
