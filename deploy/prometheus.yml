@@ -1,0 +1,13 @@
+# Prometheus config for `docker compose --profile observability up`.
+# Scrapes the search API's /metrics endpoint on the compose network.
+
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: semsearch
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8000"]

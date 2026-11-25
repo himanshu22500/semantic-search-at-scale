@@ -1,0 +1,106 @@
+# semantic-search-at-scale with Docker Compose.
+#
+# The vector and keyword indexes are embedded: LanceDB and tantivy are files on
+# the `semsearch-data` volume, opened in-process by the API, so there is no
+# separate database server to run. `indexer` writes the volume (download,
+# embed, index) and `api` serves from it. The api also writes to the volume:
+# its model caches on first start-up, and document upserts by admin keys.
+#
+#   1. Build the indexes once (CPU embedding; re-runs skip finished steps):
+#        docker compose --profile ingest run --rm indexer
+#   2. Serve them on http://localhost:8000:
+#        docker compose up -d api
+#   3. Optional metrics and traces (Prometheus :9090, Jaeger UI :16686):
+#        SEMSEARCH_TRACE_EXPORTER=otlp docker compose --profile observability up -d
+#
+# Settings come from `.env` (see .env.example); the values under
+# `environment:` win over it, because they describe the container itself.
+
+name: semsearch
+
+x-semsearch: &semsearch
+  image: ${SEMSEARCH_IMAGE:-semsearch:local}
+  build:
+    context: .
+  env_file:
+    - path: .env
+      required: false
+  volumes:
+    - semsearch-data:/data
+  init: true
+
+x-semsearch-env: &semsearch-env
+  SEMSEARCH_DATA_DIR: /data
+  SEMSEARCH_COLLECTION: ${SEMSEARCH_COLLECTION:-msmarco-100k}
+  # The image has no torch: embedding and rerank run on fastembed (ONNX, CPU).
+  SEMSEARCH_EMBED_BACKEND: fastembed
+  SEMSEARCH_RERANK_BACKEND: fastembed
+
+services:
+  indexer:
+    <<: *semsearch
+    profiles: ["ingest"]
+    command: ["build", "${SEMSEARCH_COLLECTION:-msmarco-100k}"]
+    environment:
+      <<: *semsearch-env
+    restart: "no"
+    healthcheck:
+      disable: true
+
+  api:
+    <<: *semsearch
+    command: ["serve"]
+    environment:
+      <<: *semsearch-env
+      SEMSEARCH_HOST: 0.0.0.0
+      SEMSEARCH_PORT: "8000"
+      # Tracing is off unless SEMSEARCH_TRACE_EXPORTER=otlp is set (in the
+      # shell or .env) and the `observability` profile is running.
+      SEMSEARCH_TRACE_EXPORTER: ${SEMSEARCH_TRACE_EXPORTER:-none}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=4)"
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 4g
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    profiles: ["observability"]
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.76.0
+    profiles: ["observability"]
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    # The UI is published; OTLP over HTTP (4318) stays on the compose network.
+    ports:
+      - "16686:16686"
+    restart: unless-stopped
+
+volumes:
+  semsearch-data:
