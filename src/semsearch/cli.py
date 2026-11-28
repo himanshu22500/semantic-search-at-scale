@@ -322,10 +322,14 @@ def reindex(
     )
 
 
-def _results_path(kind: str, name: str) -> Path:
-    path = Path("benchmarks/results") / f"{kind}-{name}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+def _csv(value: str, cast=str) -> list:
+    return [cast(v.strip()) for v in value.split(",") if v.strip()]
+
+
+def _save(kind: str, name: str, report: dict) -> None:
+    from semsearch.bench.common import write_result
+
+    typer.echo(f"wrote {write_result(kind, name, report)}")
 
 
 @bench_app.command("ingest")
@@ -334,10 +338,8 @@ def bench_ingest(name: str) -> None:
     from semsearch.bench.ingest import ingest_report
 
     report = ingest_report(_collection(name))
-    path = _results_path("ingest", name)
-    path.write_text(json.dumps(report, indent=2) + "\n")
     typer.echo(json.dumps(report["summary"], indent=2))
-    typer.echo(f"wrote {path}")
+    _save("ingest", name, report)
 
 
 @bench_app.command("relevance")
@@ -345,30 +347,39 @@ def bench_relevance(
     name: str,
     modes: str = typer.Option("bm25,vector,hybrid,hybrid+rerank"),
     max_queries: int | None = typer.Option(
-        None, help="evaluate only the first N queries"
+        None, help="evaluate a seeded random sample of N queries"
     ),
+    candidates: int = typer.Option(300, help="per-retriever depth before fusion"),
+    rerank_depth: int = typer.Option(100, help="fused hits the cross-encoder sees"),
+    seed: int = typer.Option(13),
 ) -> None:
     """nDCG@10 / recall@100 / MRR@10 on the collection's qrels, per mode."""
     from semsearch.bench.relevance import run_relevance
 
     report = run_relevance(
         _collection(name),
-        modes=[m.strip() for m in modes.split(",") if m.strip()],
+        modes=_csv(modes),
         max_queries=max_queries,
+        candidates=candidates,
+        rerank_depth=rerank_depth,
+        seed=seed,
         progress=typer.echo,
     )
-    path = _results_path("relevance", name)
-    path.write_text(json.dumps(report, indent=2) + "\n")
     typer.echo(json.dumps(report["results"], indent=2))
-    typer.echo(f"wrote {path}")
+    _save("relevance", name, report)
 
 
 @bench_app.command("recall")
 def bench_recall(
     name: str,
     queries: int = typer.Option(500, help="sample size"),
-    nprobes: str = typer.Option("5,10,20,40", help="nprobes values to sweep"),
-    refine: str = typer.Option("1,4", help="refine_factor values to sweep"),
+    nprobes: str = typer.Option("5,10,20,40,80", help="nprobes values to sweep"),
+    refine: str = typer.Option("1,4,10", help="refine_factor values to sweep"),
+    index_types: str = typer.Option(
+        None, help="also rebuild and sweep these ANN types, e.g. IVF_PQ,IVF_HNSW_SQ"
+    ),
+    seed: int = typer.Option(13),
+    label: str | None = typer.Option(None, help="results file suffix"),
 ) -> None:
     """ANN recall@10 against exact brute-force search, and its latency."""
     from semsearch.bench.recall import run_recall
@@ -376,25 +387,25 @@ def bench_recall(
     report = run_recall(
         _collection(name),
         n_queries=queries,
-        nprobes=[int(x) for x in nprobes.split(",")],
-        refine=[int(x) for x in refine.split(",")],
+        nprobes=_csv(nprobes, int),
+        refine=_csv(refine, int),
+        index_types=_csv(index_types) if index_types else None,
+        seed=seed,
         progress=typer.echo,
     )
-    path = _results_path("recall", name)
-    path.write_text(json.dumps(report, indent=2) + "\n")
-    typer.echo(json.dumps(report["results"], indent=2))
-    typer.echo(f"wrote {path}")
+    _save("recall", label or name, report)
 
 
 @bench_app.command("load")
 def bench_load(
     url: str = typer.Option("http://127.0.0.1:8000"),
-    collection: str | None = typer.Option(
-        None, help="queries come from this collection"
-    ),
+    collection: str | None = typer.Option(None, help="queries come from here"),
     modes: str = typer.Option("bm25,vector,hybrid,hybrid+rerank"),
     concurrency: str = typer.Option("1,8,32"),
     duration: float = typer.Option(20.0, help="seconds per (mode, concurrency)"),
+    warmup: float = typer.Option(2.0, help="seconds per run not measured"),
+    api_key: str | None = typer.Option(None, envvar="SEMSEARCH_BENCH_API_KEY"),
+    seed: int = typer.Option(13),
     label: str | None = typer.Option(None, help="results file suffix"),
 ) -> None:
     """Latency p50/p95/p99 and QPS against a running `semsearch serve`."""
@@ -404,14 +415,48 @@ def bench_load(
     report = run_load(
         url,
         _collection(name),
-        modes=[m.strip() for m in modes.split(",") if m.strip()],
-        concurrency=[int(c) for c in concurrency.split(",")],
+        modes=_csv(modes),
+        concurrency=_csv(concurrency, int),
         duration=duration,
+        warmup=warmup,
+        api_key=api_key,
+        seed=seed,
         progress=typer.echo,
     )
-    path = _results_path("load", label or name)
-    path.write_text(json.dumps(report, indent=2) + "\n")
-    typer.echo(f"wrote {path}")
+    _save("load", label or name, report)
+
+
+@bench_app.command("judge")
+def bench_judge(
+    name: str,
+    queries: int = typer.Option(25, help="queries to judge (one Claude call each)"),
+    modes: str = typer.Option("bm25,vector,hybrid"),
+    seed: int = typer.Option(13),
+) -> None:
+    """LLM-as-judge precision@10 / nDCG@10 per mode (≤ 100 Claude calls)."""
+    from semsearch.llm.judge import run_judge
+
+    report = run_judge(
+        _collection(name),
+        modes=tuple(_csv(modes)),
+        n_queries=queries,
+        seed=seed,
+        progress=typer.echo,
+    )
+    typer.echo(json.dumps(report["results"], indent=2))
+    _save("judge", name, report)
+
+
+@bench_app.command("report")
+def bench_report(
+    readme: Path = typer.Option(Path("README.md")),
+    results: Path = typer.Option(Path("benchmarks/results")),
+) -> None:
+    """Regenerate the README's benchmark section from benchmarks/results/*.json."""
+    from semsearch.bench.report import update_readme
+
+    changed = update_readme(readme, results)
+    typer.echo("README updated" if changed else "README already up to date")
 
 
 if __name__ == "__main__":
