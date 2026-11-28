@@ -218,7 +218,8 @@ class VectorIndex:
             self.table.search(np.asarray(vector, dtype=np.float32))
             .metric("cosine")
             .limit(k)
-            .select(list(columns))
+            # ask for the distance explicitly: LanceDB stops adding it by default
+            .select([*columns, "_distance"])
         )
         if exact or not self.has_ann:
             query = query.bypass_vector_index()
