@@ -113,7 +113,7 @@ class SearchEngine:
         wanted = params.offset + params.k
         depth = max(wanted, params.candidates)
         if params.rerank:
-            depth = max(depth, params.rerank_depth)
+            depth = max(depth, min(max(params.rerank_depth, wanted), 500))
 
         if params.mode == "bm25":
             hits = self._bm25_hits(query, params, depth, stages)
@@ -133,8 +133,11 @@ class SearchEngine:
                 hits = rrf({"bm25": bm25_hits, "vector": vector_hits}, k=params.rrf_k)
 
         if params.rerank and self.reranker is not None and hits:
+            # rerank at least the requested page, so pages never mix rerank
+            # scores with fused ones (capped: rerank cost is per passage)
+            rerank_depth = min(max(params.rerank_depth, wanted), 500)
             with stages.stage("rerank"):
-                head = hits[: params.rerank_depth]
+                head = hits[:rerank_depth]
                 scores = self.reranker.score(query, [h.text for h in head])
                 for hit, score in zip(head, scores, strict=True):
                     hit.scores["rerank"] = score
@@ -142,7 +145,7 @@ class SearchEngine:
                 head.sort(key=lambda h: -h.score)
                 for rank, hit in enumerate(head, start=1):
                     hit.ranks["rerank"] = rank
-                hits = head + hits[params.rerank_depth :]
+                hits = head + hits[rerank_depth:]
         if params.group_by_doc:
             hits = dedupe_docs(hits)
         stages.timings_ms["total"] = round((time.perf_counter() - started) * 1000, 3)
