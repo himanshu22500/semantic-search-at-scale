@@ -69,3 +69,23 @@ select = ["E", "F", "I", "UP", "B"]
 "src/semsearch/cli.py" = ["E402", "B008"]
 # fixture text reads better on one line
 "tests/corpus.py" = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src"]
+# Reads pydantic models and settings (e.g. `Field(256, ge=8)` is a default).
+plugins = ["pydantic.mypy"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = false
+
+[tool.coverage.run]
+source = ["semsearch"]
+
+[tool.coverage.report]
+show_missing = true
+# Added to coverage's defaults (which keep `# pragma: no cover`).
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]
