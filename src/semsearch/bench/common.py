@@ -100,6 +100,9 @@ def metadata(seed: int | None = None, params: dict | None = None) -> dict[str, A
         "seed": seed,
         "params": params,
         "hardware": hardware(),
+        # The machine is shared: the load average when the run ended puts the
+        # latency numbers in context (cores busy with other work).
+        "load_avg": [round(x, 2) for x in os.getloadavg()],
         "versions": package_versions(),
         "git": git_info(),
     }

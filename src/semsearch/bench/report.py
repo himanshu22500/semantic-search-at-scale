@@ -104,6 +104,9 @@ def _provenance(result: dict, hardware: dict | None = None) -> str:
     if command:
         parts.append(f"`{command}`")
     parts.append(_hardware(hardware or meta.get("hardware")))
+    load = meta.get("load_avg")
+    if load:
+        parts.append(f"load avg {load[0]:g} (shared machine)")
     git = meta.get("git") or {}
     if git.get("commit"):
         dirty = " + uncommitted changes" if git.get("dirty") else ""
