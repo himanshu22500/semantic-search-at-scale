@@ -110,7 +110,7 @@ def open_table(collection: Collection):
 def build(
     collection: Collection,
     *,
-    index_type: str = "IVF_PQ",
+    index_type: str = "IVF_RQ",
     num_partitions: int | None = None,
     num_sub_vectors: int | None = None,
     force_ann: bool = False,
@@ -161,7 +161,7 @@ def build(
 def create_ann_index(
     collection: Collection,
     *,
-    index_type: str = "IVF_PQ",
+    index_type: str = "IVF_RQ",
     num_partitions: int | None = None,
     num_sub_vectors: int | None = None,
 ) -> dict:
@@ -209,7 +209,7 @@ class VectorIndex:
         k: int = 10,
         *,
         filters: Filters | None = None,
-        nprobes: int = 20,
+        nprobes: int = 80,
         refine_factor: int | None = 4,
         exact: bool = False,
         columns: Sequence[str] = FIELDS,

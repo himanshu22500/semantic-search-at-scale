@@ -33,7 +33,7 @@ class SearchParams:
     candidates: int = 100  # per retriever, before fusion
     rerank_depth: int = 50
     rrf_k: int = 60
-    nprobes: int = 20
+    nprobes: int = 80
     refine_factor: int = 4
     group_by_doc: bool = False
     exact: bool = False  # brute-force vector search (for recall benchmarks)
@@ -179,7 +179,7 @@ def open_engine(
             backend=backend,
             device=settings.embed_device,
             batch_size=settings.embed_batch_size,
-            threads=settings.embed_threads,
+            threads=settings.query_threads,
         )
     reranker = None
     if rerank:
@@ -187,6 +187,6 @@ def open_engine(
             settings.rerank_model,
             backend=settings.rerank_backend,
             device=settings.embed_device,
-            threads=settings.embed_threads,
+            threads=settings.query_threads,
         )
     return SearchEngine(collection, embedder, reranker)

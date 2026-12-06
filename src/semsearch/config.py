@@ -35,8 +35,11 @@ class Settings(BaseSettings):
     embed_device: str = "auto"  # auto | mps | cuda | cpu
     # Online query embedding. ONNX on the CPU by default: one short query is
     # milliseconds there, the GPU stays free for bulk ingestion, and the
-    # vectors match the GPU-built corpus (cosine >= 0.99999, docs/decisions.md).
+    # vectors match the GPU-built corpus (scripts/embed_backends.py).
     query_embed_backend: str = "fastembed"
+    # ONNX threads per query embedding / rerank call. Requests already run in
+    # parallel (`search_workers`); more threads per call oversubscribe the CPU.
+    query_threads: int = Field(1, ge=0, le=64)
     embed_batch_size: int = 128
     # CPU threads for ONNX inference (fastembed); 0 = let the runtime decide.
     embed_threads: int = 4
@@ -52,10 +55,13 @@ class Settings(BaseSettings):
     rerank_backend: str = "fastembed"  # fastembed (CPU) | sentence-transformers
 
     # Vector index (LanceDB). `index_type` is one of LanceDB's ANN types.
+    # IVF_RQ (RaBitQ codes) won the recall/latency sweep on msmarco-1m against
+    # IVF_PQ, IVF_SQ and IVF_HNSW_SQ (benchmarks/results/recall-*.json); probing
+    # 80 partitions costs little because a query's time is mostly fixed overhead.
     index_type: Literal["IVF_PQ", "IVF_HNSW_SQ", "IVF_SQ", "IVF_RQ", "IVF_FLAT"] = (
-        "IVF_PQ"
+        "IVF_RQ"
     )
-    nprobes: int = Field(20, ge=1)
+    nprobes: int = Field(80, ge=1)
     refine_factor: int = Field(4, ge=0)
 
     # Query path defaults.

@@ -30,8 +30,9 @@ def test_defaults():
     assert s.embed_model == "BAAI/bge-small-en-v1.5"
     assert (s.embed_backend, s.embed_device) == ("auto", "auto")
     assert (s.chunk_words, s.chunk_overlap, s.shard_size) == (256, 32, 16384)
-    assert s.index_type == "IVF_PQ"
-    assert (s.nprobes, s.refine_factor) == (20, 4)
+    assert s.index_type == "IVF_RQ"
+    assert (s.nprobes, s.refine_factor) == (80, 4)
+    assert s.query_threads == 1
     assert (s.candidates, s.rrf_k, s.rerank_depth) == (100, 60, 50)
     assert s.llm_model == "claude-code:claude-opus-5-5"
     assert s.claude_bin == "claude"
