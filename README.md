@@ -1,118 +1,160 @@
 # semantic-search-at-scale
 
 Hybrid semantic search (dense vectors + BM25 keywords) over **millions of public
-documents on a single laptop**, with reproducible latency and relevance
-benchmarks.
+documents on a single 16 GB machine**: resumable GPU ingestion, on-disk indexes,
+reciprocal rank fusion with an optional cross-encoder rerank, metadata filters,
+incremental updates, and a hardened HTTP API with metrics and traces. Latency,
+recall and relevance are all measured by reproducible benchmarks in this repo.
 
-> **Status: work in progress.** This README is written first and updated as features
-> land. Every number in it comes from a script in this repo, with the command,
-> dataset size and hardware next to it. Anything not yet measured is marked
-> **target**.
+<!-- HEADLINE:START -->
+<!-- HEADLINE:END -->
 
-## What it is
+Every number in this README comes from a JSON file in
+[`benchmarks/results/`](benchmarks/results/), written by a `semsearch bench`
+command. Each file records the command, dataset size, hardware, package
+versions, git commit and the machine's load average. The tables below are
+generated from those files (`semsearch bench report`). Method:
+[`docs/benchmarks.md`](docs/benchmarks.md).
 
-- **Ingestion pipeline**: downloads a public corpus, normalises and chunks it, and
-  embeds it in batches with a small model (`BAAI/bge-small-en-v1.5`, 384-d). Every
-  batch is checkpointed, so a 1M-document job can be killed and resumed, and it
-  reports throughput (docs/sec).
-- **Vector index**: an embedded, on-disk ANN index with quantization. No Docker, no
-  server process, and it fits in the RAM of a shared 16 GB machine.
-- **Keyword index**: BM25 over the same chunks.
-- **Hybrid retrieval**: reciprocal rank fusion (RRF) of the two result lists, an
-  optional cross-encoder rerank stage, and metadata filters pushed down into both
-  indexes.
-- **Search API**: FastAPI, plus a built-in search UI.
-- **Benchmarks**: latency p50/p95/p99 and QPS under concurrent load, ingestion
-  throughput, ANN recall@10 against exact brute force, and nDCG@10 / recall@100 on
-  public BEIR datasets for BM25 vs vector vs hybrid (± rerank).
+## Quickstart (100k passages)
 
-## Why this is hard on one machine
+```bash
+uv sync --extra gpu                 # Apple Silicon / CUDA; `uv sync` for CPU only
+uv run semsearch build msmarco-100k # download → chunk → embed → index (resumable)
+uv run semsearch serve --collection msmarco-100k
+# open http://127.0.0.1:8000 for the search UI, or:
+curl 'http://127.0.0.1:8000/api/search?q=how+do+vaccines+work&mode=hybrid&k=5'
+```
 
-Search at a million documents is easy with a cluster and hard on a laptop that is
-also running other work. Three things fight each other:
+From the terminal:
 
-1. **Memory.** 1M × 384-d float32 vectors is 1.5 GB before any index structure. An
-   in-memory HNSW graph adds more on top. The index has to live on disk and stay
-   compact, which is why it uses quantization (product or scalar), with full vectors
-   kept on disk for an exact re-score of the top candidates.
-2. **Recall vs latency.** Approximate nearest-neighbour search gives up some recall
-   for speed. The knobs (partitions probed, re-score factor) trade one for the
-   other, so the repo measures recall@10 against exact brute-force search instead
-   of assuming it.
-3. **Ingestion throughput.** Embedding is the slowest step by far. At 100 docs/s,
-   1M documents take almost 3 hours. The pipeline batches on the GPU (Apple MPS),
-   writes checkpointed shards, and can run in the background at a lower priority.
+```bash
+uv run semsearch search msmarco-100k "symptoms of vitamin d deficiency" --mode hybrid
+uv run semsearch search msmarco-100k "symptoms of vitamin d deficiency" --rerank --json
+```
 
-Hybrid retrieval exists because neither signal wins on its own: BM25 is strong on
-exact terms (names, codes, rare words), and dense vectors are strong on paraphrase.
-RRF fuses the two by rank, so it needs no score calibration between them.
+Scale up by changing the name: `msmarco-1m`, `msmarco-2m`, … `msmarco-full`
+(8.8M passages). `--reuse-from` hard-links embedding shards that a smaller
+collection already computed, since `msmarco-1m` is a prefix of the larger ones:
+
+```bash
+uv run semsearch download msmarco-2m
+uv run semsearch ingest msmarco-2m --reuse-from msmarco-1m
+uv run semsearch index msmarco-2m
+```
+
+With Docker (CPU image, non-root, no PyTorch):
+
+```bash
+docker compose --profile ingest run --rm indexer       # builds $SEMSEARCH_COLLECTION
+docker compose up -d api                               # http://localhost:8000
+docker compose --profile observability up -d           # + Prometheus and Jaeger
+```
+
+## What it does
+
+| Area | What's there |
+|---|---|
+| **Ingestion** | Download (HTTP range reads of only the parquet row groups needed, cached and resumable), NFKC normalisation, 256-word chunks with overlap, batch embedding with `BAAI/bge-small-en-v1.5` on the GPU (MPS fp16) in checkpointed float16 shards. Killing the job loses at most one shard. Throughput is recorded per shard. |
+| **Vector index** | LanceDB, embedded and on disk. IVF_RQ (RaBitQ binary codes) by default, with re-scoring against full vectors; IVF_PQ, IVF_SQ and IVF_HNSW_SQ are supported and benchmarked. Metadata prefilters, a scalar index on `doc_id`. |
+| **Keyword index** | tantivy BM25 with English stemming. User text is never parsed as query syntax. |
+| **Hybrid retrieval** | BM25 and ANN run in parallel, fused by reciprocal rank fusion (k = 60); optional cross-encoder rerank (`ms-marco-MiniLM-L-6-v2`); filters (`source`, `doc_id`, word-count range) pushed down into both indexes; pagination; document-level grouping. |
+| **Updates** | Idempotent upserts (per-chunk content hashes; unchanged chunks keep their vectors), deletes, a versioned index schema, and `semsearch reindex` to migrate and rebuild. |
+| **API** | FastAPI: API-key auth (admin keys for writes), a token-bucket rate limiter, CORS, body-size and parameter limits, timeouts with a bounded worker pool, `/healthz` and `/readyz`, graceful shutdown, JSON access logs with request ids. |
+| **Observability** | Prometheus metrics (`/metrics`: per-stage and per-route latency histograms, request counts, rate-limit rejections), OpenTelemetry spans per stage (embed → ann → bm25 → fuse → rerank), exportable over OTLP. |
+| **Benchmarks** | Ingestion throughput, BEIR nDCG@10 / recall@100 for BM25, vector, hybrid and hybrid + rerank, ANN recall@10 against exact brute force across an index-parameter sweep, and HTTP load tests at several concurrency levels. |
+| **Optional LLM steps** | Query rewriting and LLM-as-judge labels through the headless Claude Code CLI behind a provider interface, locked down and capped at 100 calls per run. Search never needs an LLM. |
+| **Quality gates** | CI runs ruff, mypy, pytest with coverage (all offline: hash embedder, mocked HTTP) and the Docker build. |
+
+## Why search at millions of documents on one machine is hard
+
+1. **Memory.** 1M × 384-d float32 vectors are 1.5 GB before any index
+   structure, and the machine is shared. Here the vectors live on disk; RAM holds
+   compressed codes (RaBitQ: about one bit per dimension), and only the top candidates are
+   re-scored with full vectors read from disk.
+2. **Recall vs latency.** An ANN index trades recall for speed through its knobs
+   (partitions probed, re-score depth). The recall benchmark measures that
+   trade-off against exact brute-force search instead of assuming it.
+3. **Ingestion throughput.** Embedding is by far the slowest step. The pipeline
+   batches on the GPU, writes checkpointed shards so a long job survives being
+   killed, and never embeds the same shard twice.
+
+Hybrid retrieval exists because neither signal wins alone: BM25 is strong on
+exact terms (names, numbers, rare words) and dense vectors on paraphrase. RRF
+fuses the two by rank, so no score calibration is needed.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     subgraph Ingest["Ingestion (offline, resumable)"]
-        A[Public corpus<br/>HF / BEIR] --> B[Normalise + chunk]
-        B --> C[Batch embed<br/>bge-small, MPS fp16]
-        C --> D[(Checkpointed<br/>embedding shards)]
+        A[Public corpus<br/>HF parquet, range reads] --> B[Normalise + chunk]
+        B --> S[(Chunk shards)]
+        S --> C[Batch embed<br/>bge-small, GPU fp16]
+        C --> D[(Checkpointed<br/>float16 embedding shards)]
     end
-    subgraph Index["Index build"]
-        D --> E[(Vector index<br/>on-disk ANN + quantization)]
-        B --> F[(BM25 index)]
+    subgraph Index["Indexes (on disk)"]
+        D --> E[(LanceDB table + IVF_RQ<br/>system of record)]
+        S --> F[(tantivy BM25)]
+        U[Upserts / deletes] --> E
+        U --> F
+        E -. reindex .-> F
     end
     subgraph Query["Query path"]
-        Q[Query] --> QE[Embed query]
+        Q[Query] --> QE[Embed query<br/>ONNX on CPU]
         QE --> E
         Q --> F
-        E --> R[RRF fusion<br/>+ metadata filters]
+        E --> R[RRF fusion<br/>filters pushed down]
         F --> R
         R --> X[Optional<br/>cross-encoder rerank]
-        X --> API[FastAPI + search UI]
+        X --> API[FastAPI + search UI<br/>auth · limits · metrics · traces]
     end
 ```
 
-## Design decisions
-
-Each one is recorded with its reasoning in [`docs/decisions.md`](docs/decisions.md).
-
-- **Separate the expensive step from the cheap ones.** Embeddings are written once,
-  as checkpointed shards. Indexes are built from the shards and can be rebuilt with
-  different settings without embedding again.
-- **Embedded, on-disk indexes.** No Docker and no extra server process: the
-  indexes are files on disk, opened by the API process.
-- **Fusion by rank, not score.** RRF (k = 60) needs no tuning per corpus and is a
-  strong baseline in the literature.
-- **Measure, don't assume.** Recall is measured against exact search; relevance is
-  measured on public qrels; latency is measured under concurrent load.
-- **LLM steps are optional.** Search works with no LLM at all. Optional steps (query
-  rewriting, LLM-as-judge labels) go through a provider interface over the
-  headless Claude Code CLI, capped at about 100 calls per run.
+More in [`docs/architecture.md`](docs/architecture.md).
 
 ## Benchmarks
 
-All numbers below are **targets** until a benchmark script has measured them.
+<!-- BENCHMARKS:START -->
+<!-- BENCHMARKS:END -->
 
-| Metric | Target |
-|---|---|
-| Corpus size | ≥ 1M passages on one 16 GB machine |
-| Embedding throughput | target ≥ 1,000 passages/s |
-| ANN recall@10 vs exact | target ≥ 0.95 |
-| Hybrid query latency p95 (no rerank) | target < 50 ms |
-| Hybrid nDCG@10 on BEIR | target ≥ the better of BM25 and vector alone |
+## Design decisions
+
+The full log with alternatives considered is in
+[`docs/decisions.md`](docs/decisions.md). In short:
+
+- **Embed once, index many times.** Embeddings are checkpointed shards; indexes
+  are rebuilt from them with different settings without re-embedding.
+- **GPU for bulk, CPU for queries.** Ingestion embeds on the GPU; the API embeds
+  queries with ONNX on the CPU. Both produce the same vectors
+  (`scripts/embed_backends.py`), so the CPU-only Docker image serves indexes
+  built on a GPU host.
+- **Embedded, on-disk indexes.** LanceDB and tantivy are libraries reading files.
+  There is no database server to run, and memory stays small.
+- **Fusion by rank.** RRF needs no per-corpus score calibration.
+- **Filters inside the retrievers.** A selective filter still returns a full
+  page.
+- **The vector table is the system of record.** BM25 is derived from it, and the
+  schema is versioned, so a reindex can always rebuild.
+- **Measure, don't assume.** Recall is measured against exact search, relevance
+  on public qrels, latency under concurrent load.
+
+## Documentation
+
+- [`docs/architecture.md`](docs/architecture.md): components, data flow, on-disk layout
+- [`docs/operations.md`](docs/operations.md): deploy, configure, scale, reindex, troubleshoot
+- [`docs/benchmarks.md`](docs/benchmarks.md): method and how to reproduce every table
+- [`docs/extending.md`](docs/extending.md): new corpora, models, index backends
+- [`docs/datasets.md`](docs/datasets.md): sources and licences
+- [`docs/decisions.md`](docs/decisions.md): decision log
 
 ## Roadmap
 
-- [ ] Project skeleton: CLI, config, offline tests, CI
-- [ ] Ingestion: download, normalise, chunk, resumable batch embedding
-- [ ] Vector index + BM25 index
-- [ ] Hybrid search: RRF, metadata filters, cross-encoder rerank
-- [ ] FastAPI search API + search UI
-- [ ] Benchmarks: latency/QPS, ingestion, ANN recall, BEIR relevance
-- [ ] 100k-document quickstart, end to end
-- [ ] Scale to ≥ 1M documents
-- [ ] Optional LLM query rewriting via a provider interface
+See [`ROADMAP.md`](ROADMAP.md). Next: sharding and read replicas, a learned
+sparse retriever (SPLADE) as a third signal, streaming ingestion, query caching.
 
 ## Licence
 
-Code: MIT. Datasets are downloaded by scripts and never committed; each keeps its
-own licence, listed in [`docs/datasets.md`](docs/datasets.md).
+Code: MIT ([`LICENSE`](LICENSE)). Datasets are downloaded by `semsearch download`
+and never committed. Each keeps its own licence: MS MARCO is for non-commercial
+research use only. See [`docs/datasets.md`](docs/datasets.md).
