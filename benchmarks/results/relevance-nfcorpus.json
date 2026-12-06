@@ -1,0 +1,147 @@
+{
+  "kind": "relevance",
+  "collection": "nfcorpus",
+  "n_queries": 323,
+  "n_docs": 3633,
+  "params": {
+    "modes": [
+      "bm25",
+      "vector",
+      "hybrid",
+      "hybrid+rerank"
+    ],
+    "max_queries": null,
+    "k": 100,
+    "candidates": 300,
+    "rerank_depth": 100,
+    "rrf_k": 60,
+    "nprobes": 20,
+    "refine_factor": 4,
+    "group_by_doc": true,
+    "reranker": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+    "embedder": "BAAI/bge-small-en-v1.5"
+  },
+  "results": {
+    "bm25": {
+      "ndcg@10": 0.3233,
+      "recall@10": 0.1578,
+      "recall@100": 0.2542,
+      "mrr@10": 0.5265,
+      "latency_ms": {
+        "mean": 14.025,
+        "p50": 5.953,
+        "p95": 69.174
+      },
+      "stages_ms": {
+        "bm25": 12.602,
+        "total": 12.935
+      }
+    },
+    "vector": {
+      "ndcg@10": 0.3433,
+      "recall@10": 0.1636,
+      "recall@100": 0.3129,
+      "mrr@10": 0.5272,
+      "latency_ms": {
+        "mean": 80.306,
+        "p50": 52.95,
+        "p95": 207.362
+      },
+      "stages_ms": {
+        "embed": 46.9,
+        "ann": 32.706,
+        "total": 80.006
+      }
+    },
+    "hybrid": {
+      "ndcg@10": 0.3644,
+      "recall@10": 0.176,
+      "recall@100": 0.3212,
+      "mrr@10": 0.5648,
+      "latency_ms": {
+        "mean": 115.172,
+        "p50": 81.89,
+        "p95": 273.112
+      },
+      "stages_ms": {
+        "bm25": 4.576,
+        "embed": 67.594,
+        "ann": 41.429,
+        "fuse": 3.06,
+        "total": 113.799
+      }
+    },
+    "hybrid+rerank": {
+      "ndcg@10": 0.3441,
+      "recall@10": 0.1628,
+      "recall@100": 0.3047,
+      "mrr@10": 0.5619,
+      "latency_ms": {
+        "mean": 1567.063,
+        "p50": 1519.267,
+        "p95": 2057.483
+      },
+      "stages_ms": {
+        "bm25": 8.757,
+        "embed": 52.291,
+        "ann": 38.015,
+        "fuse": 1.644,
+        "rerank": 1473.253,
+        "total": 1566.094
+      }
+    }
+  },
+  "metadata": {
+    "timestamp": "2026-12-06T18:45:02+00:00",
+    "command": "semsearch bench relevance nfcorpus",
+    "seed": 13,
+    "params": {
+      "modes": [
+        "bm25",
+        "vector",
+        "hybrid",
+        "hybrid+rerank"
+      ],
+      "max_queries": null,
+      "k": 100,
+      "candidates": 300,
+      "rerank_depth": 100,
+      "rrf_k": 60,
+      "nprobes": 20,
+      "refine_factor": 4,
+      "group_by_doc": true,
+      "reranker": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+      "embedder": "BAAI/bge-small-en-v1.5"
+    },
+    "hardware": {
+      "machine": "arm64",
+      "system": "Darwin 27.2.0",
+      "python": "3.14.0",
+      "cpu_count": 10,
+      "chip": "Apple M5",
+      "ram_gb": 16,
+      "os": "macOS 27.2.1"
+    },
+    "load_avg": [
+      63.84,
+      108.38,
+      118.75
+    ],
+    "versions": {
+      "semantic-search-at-scale": "0.1.0",
+      "lancedb": "0.42.1",
+      "pylance": "15.0.0",
+      "tantivy": "0.27.0",
+      "numpy": "2.5.5",
+      "pyarrow": "26.0.1",
+      "fastembed": "0.9.1",
+      "onnxruntime": "1.32.0",
+      "torch": "2.15.0",
+      "sentence-transformers": "6.3.0"
+    },
+    "git": {
+      "commit": "3253e78",
+      "dirty": true
+    }
+  }
+}

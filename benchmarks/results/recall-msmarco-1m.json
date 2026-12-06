@@ -1,0 +1,306 @@
+{
+  "kind": "recall",
+  "collection": "msmarco-1m",
+  "rows": 1000002,
+  "dim": 384,
+  "k": 10,
+  "n_queries": 500,
+  "queries": {
+    "real": 201,
+    "pseudo": 299
+  },
+  "params": {
+    "n_queries": 500,
+    "nprobes": [
+      5,
+      10,
+      20,
+      40,
+      80
+    ],
+    "refine": [
+      1,
+      4,
+      10
+    ],
+    "k": 10,
+    "index_types": null,
+    "flat_scan_queries": 50,
+    "tie_eps": 1e-05
+  },
+  "indexes": [
+    {
+      "index_type": "IVF_PQ",
+      "rebuilt": false,
+      "num_partitions": 1000,
+      "num_sub_vectors": 48,
+      "build_seconds": 52.5,
+      "index_bytes": 52555742
+    }
+  ],
+  "results": [
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 5,
+      "refine_factor": 1,
+      "recall@10": 0.569,
+      "recall@10_strict": 0.569,
+      "latency_ms": {
+        "mean": 18.131,
+        "p50": 14.17,
+        "p95": 39.103,
+        "p99": 82.916
+      }
+    },
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 5,
+      "refine_factor": 4,
+      "recall@10": 0.7056,
+      "recall@10_strict": 0.7056,
+      "latency_ms": {
+        "mean": 23.789,
+        "p50": 16.468,
+        "p95": 66.223,
+        "p99": 134.076
+      }
+    },
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 5,
+      "refine_factor": 10,
+      "recall@10": 0.7184,
+      "recall@10_strict": 0.7184,
+      "latency_ms": {
+        "mean": 18.184,
+        "p50": 14.116,
+        "p95": 38.163,
+        "p99": 64.687
+      }
+    },
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 10,
+      "refine_factor": 1,
+      "recall@10": 0.613,
+      "recall@10_strict": 0.613,
+      "latency_ms": {
+        "mean": 19.637,
+        "p50": 13.903,
+        "p95": 57.339,
+        "p99": 108.993
+      }
+    },
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 10,
+      "refine_factor": 4,
+      "recall@10": 0.776,
+      "recall@10_strict": 0.776,
+      "latency_ms": {
+        "mean": 24.98,
+        "p50": 15.067,
+        "p95": 74.092,
+        "p99": 144.497
+      }
+    },
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 10,
+      "refine_factor": 10,
+      "recall@10": 0.7924,
+      "recall@10_strict": 0.7924,
+      "latency_ms": {
+        "mean": 42.452,
+        "p50": 22.964,
+        "p95": 137.331,
+        "p99": 200.681
+      }
+    },
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 20,
+      "refine_factor": 1,
+      "recall@10": 0.653,
+      "recall@10_strict": 0.653,
+      "latency_ms": {
+        "mean": 28.144,
+        "p50": 17.664,
+        "p95": 96.328,
+        "p99": 138.817
+      }
+    },
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 20,
+      "refine_factor": 4,
+      "recall@10": 0.8474,
+      "recall@10_strict": 0.8474,
+      "latency_ms": {
+        "mean": 20.017,
+        "p50": 14.378,
+        "p95": 49.245,
+        "p99": 103.463
+      }
+    },
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 20,
+      "refine_factor": 10,
+      "recall@10": 0.8698,
+      "recall@10_strict": 0.8698,
+      "latency_ms": {
+        "mean": 20.341,
+        "p50": 14.005,
+        "p95": 54.171,
+        "p99": 95.425
+      }
+    },
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 40,
+      "refine_factor": 1,
+      "recall@10": 0.6708,
+      "recall@10_strict": 0.6708,
+      "latency_ms": {
+        "mean": 18.878,
+        "p50": 14.103,
+        "p95": 47.481,
+        "p99": 109.512
+      }
+    },
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 40,
+      "refine_factor": 4,
+      "recall@10": 0.8858,
+      "recall@10_strict": 0.8858,
+      "latency_ms": {
+        "mean": 22.7,
+        "p50": 14.886,
+        "p95": 67.589,
+        "p99": 133.874
+      }
+    },
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 40,
+      "refine_factor": 10,
+      "recall@10": 0.9144,
+      "recall@10_strict": 0.9144,
+      "latency_ms": {
+        "mean": 23.795,
+        "p50": 15.416,
+        "p95": 65.153,
+        "p99": 165.325
+      }
+    },
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 80,
+      "refine_factor": 1,
+      "recall@10": 0.68,
+      "recall@10_strict": 0.68,
+      "latency_ms": {
+        "mean": 20.467,
+        "p50": 14.338,
+        "p95": 49.112,
+        "p99": 95.123
+      }
+    },
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 80,
+      "refine_factor": 4,
+      "recall@10": 0.9082,
+      "recall@10_strict": 0.9082,
+      "latency_ms": {
+        "mean": 22.924,
+        "p50": 15.161,
+        "p95": 65.616,
+        "p99": 111.297
+      }
+    },
+    {
+      "index_type": "IVF_PQ",
+      "nprobes": 80,
+      "refine_factor": 10,
+      "recall@10": 0.939,
+      "recall@10_strict": 0.939,
+      "latency_ms": {
+        "mean": 23.364,
+        "p50": 16.054,
+        "p95": 58.405,
+        "p99": 113.736
+      }
+    }
+  ],
+  "exact": {
+    "method": "numpy brute force, cosine, float16 shards cast to float32",
+    "exact_numpy_seconds": 16.373,
+    "numpy_ms_per_query": 32.747,
+    "flat_scan_queries": 50,
+    "flat_scan_latency_ms": {
+      "mean": 2240.808,
+      "p50": 1889.348,
+      "p95": 5035.889,
+      "p99": 6453.897
+    },
+    "flat_scan_recall@10": 1.0,
+    "flat_scan_recall@10_strict": 1.0
+  },
+  "metadata": {
+    "timestamp": "2026-12-06T18:29:00+00:00",
+    "command": "semsearch bench recall msmarco-1m --queries 500 --nprobes 5,10,20,40,80 --refine 1,4,10",
+    "seed": 13,
+    "params": {
+      "n_queries": 500,
+      "nprobes": [
+        5,
+        10,
+        20,
+        40,
+        80
+      ],
+      "refine": [
+        1,
+        4,
+        10
+      ],
+      "k": 10,
+      "index_types": null,
+      "flat_scan_queries": 50,
+      "tie_eps": 1e-05
+    },
+    "hardware": {
+      "machine": "arm64",
+      "system": "Darwin 27.2.0",
+      "python": "3.14.0",
+      "cpu_count": 10,
+      "chip": "Apple M5",
+      "ram_gb": 16,
+      "os": "macOS 27.2.1"
+    },
+    "load_avg": [
+      169.35,
+      116.03,
+      85.38
+    ],
+    "versions": {
+      "semantic-search-at-scale": "0.1.0",
+      "lancedb": "0.42.1",
+      "pylance": "15.0.0",
+      "tantivy": "0.27.0",
+      "numpy": "2.5.5",
+      "pyarrow": "26.0.1",
+      "fastembed": "0.9.1",
+      "onnxruntime": "1.32.0",
+      "torch": "2.15.0",
+      "sentence-transformers": "6.3.0"
+    },
+    "git": {
+      "commit": "3253e78",
+      "dirty": true
+    }
+  }
+}
