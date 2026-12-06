@@ -1,0 +1,130 @@
+{
+  "kind": "load",
+  "url": "http://127.0.0.1:18731",
+  "collection": "msmarco-1m",
+  "server": {
+    "status_code": 404,
+    "detail": "Not Found"
+  },
+  "params": {
+    "modes": [
+      "hybrid"
+    ],
+    "concurrency": [
+      1,
+      16
+    ],
+    "duration": 15.0,
+    "warmup": 2.0,
+    "k": 10,
+    "timeout": 60.0,
+    "queries": 201,
+    "api_key": false
+  },
+  "runs": [
+    {
+      "mode": "hybrid",
+      "concurrency": 1,
+      "count": 938,
+      "ok": 938,
+      "errors": 0,
+      "status_codes": {
+        "200": 938
+      },
+      "error_types": {},
+      "seconds": 15.0,
+      "qps": 62.53,
+      "latency_ms": {
+        "mean": 15.999,
+        "p50": 15.512,
+        "p95": 21.628,
+        "p99": 28.639,
+        "max": 38.25
+      },
+      "server_ms": {
+        "embed": 4.517,
+        "bm25": 7.397,
+        "ann": 9.096,
+        "fuse": 0.207,
+        "total": 14.011
+      }
+    },
+    {
+      "mode": "hybrid",
+      "concurrency": 16,
+      "count": 2118,
+      "ok": 2118,
+      "errors": 0,
+      "status_codes": {
+        "200": 2118
+      },
+      "error_types": {},
+      "seconds": 15.0,
+      "qps": 141.2,
+      "latency_ms": {
+        "mean": 113.306,
+        "p50": 109.597,
+        "p95": 156.695,
+        "p99": 201.804,
+        "max": 573.266
+      },
+      "server_ms": {
+        "embed": 9.295,
+        "ann": 17.139,
+        "bm25": 13.924,
+        "fuse": 0.482,
+        "total": 53.229
+      }
+    }
+  ],
+  "metadata": {
+    "timestamp": "2026-12-06T18:52:46+00:00",
+    "command": "semsearch bench load --url http://127.0.0.1:18731 --collection msmarco-1m --modes hybrid --concurrency 1,16 --duration 15 --label msmarco-1m-before",
+    "seed": 13,
+    "params": {
+      "modes": [
+        "hybrid"
+      ],
+      "concurrency": [
+        1,
+        16
+      ],
+      "duration": 15.0,
+      "warmup": 2.0,
+      "k": 10,
+      "timeout": 60.0,
+      "queries": 201,
+      "api_key": false
+    },
+    "hardware": {
+      "machine": "arm64",
+      "system": "Darwin 27.2.0",
+      "python": "3.14.0",
+      "cpu_count": 10,
+      "chip": "Apple M5",
+      "ram_gb": 16,
+      "os": "macOS 27.2.1"
+    },
+    "load_avg": [
+      21.32,
+      31.46,
+      73.06
+    ],
+    "versions": {
+      "semantic-search-at-scale": "0.1.0",
+      "lancedb": "0.42.1",
+      "pylance": "15.0.0",
+      "tantivy": "0.27.0",
+      "numpy": "2.5.5",
+      "pyarrow": "26.0.1",
+      "fastembed": "0.9.1",
+      "onnxruntime": "1.32.0",
+      "torch": "2.15.0",
+      "sentence-transformers": "6.3.0"
+    },
+    "git": {
+      "commit": "3253e78",
+      "dirty": true
+    }
+  }
+}
