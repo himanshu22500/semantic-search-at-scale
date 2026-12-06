@@ -52,7 +52,9 @@ class Settings(BaseSettings):
 
     # Reranking (optional stage after fusion).
     rerank_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-    rerank_backend: str = "fastembed"  # fastembed (CPU) | sentence-transformers
+    # auto: the GPU cross-encoder when the `gpu` extra is installed (much faster:
+    # benchmarks/results/load-msmarco-1m-rerank-gpu.json), else ONNX on the CPU.
+    rerank_backend: str = "auto"  # auto | sentence-transformers | fastembed
 
     # Vector index (LanceDB). `index_type` is one of LanceDB's ANN types.
     # IVF_RQ (RaBitQ codes) won the recall/latency sweep on msmarco-1m against

@@ -164,7 +164,7 @@ The settings that matter most in production:
 | `SEMSEARCH_QUERY_EMBED_BACKEND` | `fastembed` | Backend for query embedding in `serve`, `search`, `upsert` and the benchmarks. |
 | `SEMSEARCH_QUERY_THREADS` | `1` | ONNX threads per query embedding and per rerank call (0-64; `0` lets the runtime decide). |
 | `SEMSEARCH_EMBED_THREADS` | `4` | ONNX threads for fastembed during ingestion; `0` lets the runtime decide. |
-| `SEMSEARCH_RERANK_MODEL`, `SEMSEARCH_RERANK_BACKEND` | `cross-encoder/ms-marco-MiniLM-L-6-v2`, `fastembed` | The cross-encoder. |
+| `SEMSEARCH_RERANK_MODEL`, `SEMSEARCH_RERANK_BACKEND` | `cross-encoder/ms-marco-MiniLM-L-6-v2`, `auto` | The cross-encoder; `auto` = GPU with the `gpu` extra, else ONNX on the CPU. |
 | `SEMSEARCH_INDEX_TYPE` | `IVF_RQ` | ANN index type used by `semsearch index`. |
 | `SEMSEARCH_CHUNK_WORDS`, `SEMSEARCH_CHUNK_OVERLAP` | `256`, `32` | Chunking, for ingestion and for upserts. |
 | `SEMSEARCH_LOG_LEVEL`, `SEMSEARCH_LOG_JSON` | `info`, `true` | Logging. |
