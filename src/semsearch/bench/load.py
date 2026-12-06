@@ -127,7 +127,7 @@ async def _run(
 
 async def _server_info(client: httpx.AsyncClient, url: str) -> dict[str, Any]:
     try:
-        response = await client.get("/api/health")
+        response = await client.get("/readyz")
     except httpx.TransportError as exc:
         raise RuntimeError(f"cannot reach the search API at {url}: {exc}") from exc
     info: dict[str, Any] = {"status_code": response.status_code}

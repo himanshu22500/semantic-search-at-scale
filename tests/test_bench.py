@@ -282,7 +282,7 @@ def test_load_against_a_mock_server(tiny):
     searches: list[httpx.Request] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/api/health":
+        if request.url.path == "/readyz":
             return httpx.Response(200, json={"status": "ok", "collection": "tiny"})
         searches.append(request)
         n = len(searches)

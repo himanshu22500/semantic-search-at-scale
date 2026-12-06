@@ -35,6 +35,7 @@ def load_results(results_dir: Path) -> list[dict]:
         except (OSError, ValueError):
             continue
         if isinstance(data, dict) and data.get("kind") in KINDS:
+            data.setdefault("_run", path.stem.removeprefix(f"{data['kind']}-"))
             results.append(data)
     return results
 
@@ -105,7 +106,9 @@ def _provenance(result: dict, hardware: dict | None = None) -> str:
         parts.append(f"`{command}`")
     parts.append(_hardware(hardware or meta.get("hardware")))
     load = meta.get("load_avg")
-    if load:
+    # an ingest report is written after the job: its load average says nothing
+    # about the conditions the embedding ran in
+    if load and result.get("kind") != "ingest":
         parts.append(f"load avg {load[0]:g} (shared machine)")
     git = meta.get("git") or {}
     if git.get("commit"):
@@ -285,14 +288,14 @@ def _recall(results: list[dict]) -> str:
 
 
 def _load(results: list[dict]) -> str:
-    results = sorted(results, key=lambda r: r["collection"])
+    results = sorted(results, key=lambda r: (r["collection"], r.get("_run", "")))
     with_errors = any(run.get("errors") for r in results for run in r["runs"])
     rows, footer = [], []
     for r in results:
         for run in r["runs"]:
             lat = run["latency_ms"]
             row = [
-                r["collection"],
+                str(r.get("_run") or r["collection"]),
                 MODE_LABELS.get(run["mode"], run["mode"]),
                 str(run["concurrency"]),
                 f"{run['qps']:,.1f}",
@@ -304,7 +307,7 @@ def _load(results: list[dict]) -> str:
                 row.append(f"{run.get('errors', 0)}/{run.get('count', 0)}")
             rows.append(row)
         footer.append(_provenance(r))
-    header = ["Collection", "Mode", "Concurrency", "QPS", "p50 ms", "p95 ms", "p99 ms"]
+    header = ["Run", "Mode", "Concurrency", "QPS", "p50 ms", "p95 ms", "p99 ms"]
     if with_errors:
         header.append("Errors")
     table = _table(header, "llrrrrr" + ("r" if with_errors else ""), rows)
