@@ -89,9 +89,8 @@ GitHub Issue ─▶ claim it ─▶ branch + code + offline tests
 
 ### Wording
 
-- This is an open-source search service. Never describe it as a demo,
-  portfolio, learning, practice or toy project, in code, docs, commits or PRs.
-  The web page is the "search UI".
+- This is a production search service. Describe it that way in code, docs,
+  commits and PRs. The web page is the "search UI".
 - Plain, direct technical English. Short sentences. No marketing words.
 
 ## Project map
