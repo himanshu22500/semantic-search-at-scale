@@ -7,6 +7,20 @@ incremental updates, and a hardened HTTP API with metrics and traces. Latency,
 recall and relevance are all measured by reproducible benchmarks in this repo.
 
 <!-- HEADLINE:START -->
+**Measured at 1,000,000 MS MARCO passages on one Apple M5 with 16 GB RAM**, a
+machine shared with other heavy jobs (each result file records its load average):
+
+| | Result | Source |
+|---|---|---|
+| Scale | 1,000,000 passages → 1,000,002 chunks, embedded, BM25 + IVF_RQ indexed | `ingest-msmarco-1m.json` |
+| ANN recall@10 vs exact brute force | **0.966** at p50 **6.0 ms** per ANN call (IVF_RQ, nprobes 80, refine 4; 500 queries) | `recall-msmarco-1m-index-types.json` |
+| Hybrid search over HTTP | **58 QPS**, p50 **16.3 ms** at concurrency 1; **114 QPS** at concurrency 16 (p95 188 ms) | `load-msmarco-1m.json` |
+| BM25 search over HTTP | **480 QPS** at concurrency 16 (p50 32.5 ms) | `load-msmarco-1m.json` |
+| BEIR SciFact nDCG@10 | BM25 0.668 · vector 0.711 · **hybrid 0.719** | `relevance-scifact.json` |
+| BEIR NFCorpus nDCG@10 | BM25 0.323 · vector 0.343 · **hybrid 0.364** | `relevance-nfcorpus.json` |
+| Embedding throughput (GPU, fp16) | **824 passages/s** (msmarco-100k, quiet machine) | `ingest-msmarco-100k.json` |
+| Optimisation: index default | recall@10 0.847 (IVF_PQ, nprobes 20) → **0.966** (IVF_RQ, nprobes 80) | `recall-msmarco-1m*.json` |
+| Optimisation: rerank on GPU | hybrid + rerank p50 698 ms (CPU) → **156 ms** (GPU) at concurrency 1 | `load-msmarco-1m*.json` |
 <!-- HEADLINE:END -->
 
 Every number in this README comes from a JSON file in
@@ -116,7 +130,127 @@ More in [`docs/architecture.md`](docs/architecture.md).
 ## Benchmarks
 
 <!-- BENCHMARKS:START -->
+<!-- generated from benchmarks/results/*.json: edit those, not this -->
+
+### Ingestion
+
+Embedding throughput is model time over the shards embedded in that collection; index build is LanceDB load + ANN training, and tantivy.
+
+| Collection | Docs | Chunks | Model (device) | Chunks/s | Docs/s | Index build |
+| --- | ---: | ---: | --- | ---: | ---: | --- |
+| msmarco-100k | 100,000 | 100,001 | bge-small-en-v1.5 (mps) | 824 | 824 | LanceDB IVF_RQ 2.7 s, BM25 0.8 s |
+| msmarco-1m | 1,000,000 | 1,000,002 | bge-small-en-v1.5 (mps) | 455 | 455 | LanceDB IVF_RQ 43 s, BM25 7.5 s |
+
+- `semsearch bench ingest msmarco-100k` · Apple M5, 16 GB RAM, macOS 27.2.1 · commit `ea4c391` · 2026-12-06
+- `semsearch bench ingest msmarco-1m` · Apple M5, 16 GB RAM, macOS 27.2.1 · commit `ea4c391` · 2026-12-06
+
+### Relevance
+
+nDCG@10 / recall@100 on the collection's public qrels, ranking documents (best chunk per document); best nDCG@10 per row in bold.
+
+| Collection | Queries | BM25 | Vector | Hybrid | Hybrid + rerank |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| nfcorpus | 323 | 0.323 / 0.254 | 0.343 / 0.313 | **0.364 / 0.321** | 0.344 / 0.305 |
+| scifact | 300 | 0.668 / 0.908 | 0.711 / 0.947 | **0.719 / 0.967** | 0.675 / 0.967 |
+
+- `semsearch bench relevance nfcorpus` · Apple M5, 16 GB RAM, macOS 27.2.1 · load avg 63.84 (shared machine) · commit `3253e78` + uncommitted changes · 2026-12-06
+- `semsearch bench relevance scifact` · Apple M5, 16 GB RAM, macOS 27.2.1 · load avg 158.83 (shared machine) · commit `3253e78` + uncommitted changes · 2026-12-06
+
+### ANN recall
+
+Recall@10 of the ANN index against exact brute-force search, and the latency of the vector search alone. Only the rows on the recall/latency frontier are shown; the JSON has the full sweep.
+
+| Collection | Rows | Index | nprobes | refine | Recall@10 | p50 ms | p95 ms |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| msmarco-1m | 1,000,002 | IVF_HNSW_SQ | 20 | 1 | 0.865 | 5.91 | 10.8 |
+| msmarco-1m | 1,000,002 | IVF_HNSW_SQ | 20 | 4 | 0.877 | 7.39 | 18.2 |
+| msmarco-1m | 1,000,002 | IVF_HNSW_SQ | 40 | 4 | 0.933 | 8.34 | 14.5 |
+| msmarco-1m | 1,000,002 | IVF_HNSW_SQ | 80 | 4 | 0.964 | 10.8 | 19.0 |
+| msmarco-1m | 1,000,002 | IVF_SQ | 20 | 1 | 0.862 | 4.47 | 9.04 |
+| msmarco-1m | 1,000,002 | IVF_SQ | 20 | 4 | 0.877 | 4.95 | 16.3 |
+| msmarco-1m | 1,000,002 | IVF_SQ | 40 | 1 | 0.910 | 5.52 | 13.0 |
+| msmarco-1m | 1,000,002 | IVF_SQ | 40 | 4 | 0.927 | 6.04 | 15.2 |
+| msmarco-1m | 1,000,002 | IVF_SQ | 80 | 4 | 0.960 | 11.5 | 33.5 |
+| msmarco-1m | 1,000,002 | IVF_RQ | 80 | 1 | 0.954 | 3.16 | 4.48 |
+| msmarco-1m | 1,000,002 | IVF_RQ | 80 | 4 | 0.966 | 6.04 | 11.5 |
+| msmarco-1m | 1,000,002 | none (exact scan) | — | — | 1.000 | 834.4 | 3490.5 |
+| msmarco-1m | 1,000,002 | IVF_PQ | 10 | 1 | 0.613 | 13.9 | 57.3 |
+| msmarco-1m | 1,000,002 | IVF_PQ | 20 | 10 | 0.870 | 14.0 | 54.2 |
+| msmarco-1m | 1,000,002 | IVF_PQ | 40 | 4 | 0.886 | 14.9 | 67.6 |
+| msmarco-1m | 1,000,002 | IVF_PQ | 80 | 4 | 0.908 | 15.2 | 65.6 |
+| msmarco-1m | 1,000,002 | IVF_PQ | 40 | 10 | 0.914 | 15.4 | 65.2 |
+| msmarco-1m | 1,000,002 | IVF_PQ | 80 | 10 | 0.939 | 16.1 | 58.4 |
+| msmarco-1m | 1,000,002 | none (exact scan) | — | — | 1.000 | 1889.3 | 5035.9 |
+
+- `semsearch bench recall msmarco-1m --queries 500 --nprobes 10,20,40,80 --refine 1,4 --index-types IVF_HNSW_SQ,IVF_SQ,IVF_RQ --label msmarco-1m-index-types` · Apple M5, 16 GB RAM, macOS 27.2.1 · load avg 56.87 (shared machine) · commit `3253e78` + uncommitted changes · 2026-12-06
+- `semsearch bench recall msmarco-1m --queries 500 --nprobes 5,10,20,40,80 --refine 1,4,10` · Apple M5, 16 GB RAM, macOS 27.2.1 · load avg 169.35 (shared machine) · commit `3253e78` + uncommitted changes · 2026-12-06
+
+### Latency and throughput
+
+Closed-loop HTTP load on `GET /api/search` (k = 10): client-side latency, and successful queries per second.
+
+| Run | Mode | Concurrency | QPS | p50 ms | p95 ms | p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| msmarco-1m | BM25 | 1 | 197.3 | 5.04 | 9.11 | 10.5 |
+| msmarco-1m | BM25 | 16 | 479.9 | 32.5 | 44.0 | 52.7 |
+| msmarco-1m | Vector | 1 | 74.7 | 12.9 | 17.7 | 21.9 |
+| msmarco-1m | Vector | 16 | 144.7 | 108.1 | 148.5 | 180.4 |
+| msmarco-1m | Hybrid | 1 | 58.1 | 16.3 | 23.1 | 29.8 |
+| msmarco-1m | Hybrid | 16 | 113.9 | 135.6 | 188.4 | 244.8 |
+| msmarco-1m | Hybrid + rerank | 1 | 1.5 | 697.8 | 967.3 | 981.5 |
+| msmarco-1m | Hybrid + rerank | 16 | 2.1 | 6709.9 | 8731.4 | 8812.3 |
+| msmarco-1m-before | Hybrid | 1 | 62.5 | 15.5 | 21.6 | 28.6 |
+| msmarco-1m-before | Hybrid | 16 | 141.2 | 109.6 | 156.7 | 201.8 |
+| msmarco-1m-rerank-gpu | Hybrid + rerank | 1 | 6.1 | 155.6 | 236.9 | 264.8 |
+| msmarco-1m-rerank-gpu | Hybrid + rerank | 16 | 6.9 | 2351.7 | 2681.8 | 2708.0 |
+
+- `semsearch bench load --url http://127.0.0.1:18731 --collection msmarco-1m --modes bm25,vector,hybrid,hybrid+rerank --concurrency 1,16 --duration 15 --label msmarco-1m` · Apple M5, 16 GB RAM, macOS 27.2.1 · load avg 12.97 (shared machine) · commit `3253e78` + uncommitted changes · 2026-12-06
+- `semsearch bench load --url http://127.0.0.1:18731 --collection msmarco-1m --modes hybrid --concurrency 1,16 --duration 15 --label msmarco-1m-before` · Apple M5, 16 GB RAM, macOS 27.2.1 · load avg 21.32 (shared machine) · commit `3253e78` + uncommitted changes · 2026-12-06
+- `semsearch bench load --url http://127.0.0.1:18731 --collection msmarco-1m --modes hybrid+rerank --concurrency 1,16 --duration 15 --label msmarco-1m-rerank-gpu` · Apple M5, 16 GB RAM, macOS 27.2.1 · load avg 12.68 (shared machine) · commit `ea4c391` · 2026-12-06
+
 <!-- BENCHMARKS:END -->
+
+**Reading the tables.**
+
+- **Scale.** Every MS MARCO number is at `msmarco-1m` (1,000,000 passages). A
+  2M run was started with `--reuse-from msmarco-1m` and stopped at about 1.1M
+  embedded, to finish within the time budget. The relevance numbers are on the
+  full BEIR SciFact (5,183 docs, 300 queries) and NFCorpus (3,633 docs,
+  323 queries) test sets.
+- **Load-test runs.**
+  - `msmarco-1m-before`: the first defaults (IVF_PQ, nprobes 20, refine 4, 4
+    ONNX threads per query).
+  - `msmarco-1m`: the current defaults (IVF_RQ, nprobes 80, refine 4, 1 ONNX
+    thread per query, cross-encoder on the CPU).
+  - `msmarco-1m-rerank-gpu`: the current defaults with the cross-encoder on the
+    GPU (`SEMSEARCH_RERANK_BACKEND=sentence-transformers`, now the `auto`
+    default when the `gpu` extra is installed).
+  - The current defaults trade some throughput at concurrency 16
+    (141 → 114 QPS) for recall@10 0.847 → 0.966.
+  - The load generator runs on the same machine as the server.
+- **Shared machine.** The 1M embedding (455 chunks/s) ran while other jobs kept
+  the load average between about 45 and 180. The 100k re-run (824 chunks/s) was
+  on a quiet machine. The relevance and recall sweeps also ran under heavy load,
+  which inflates their latencies but not their recall or nDCG.
+- **Embedding backends** (`benchmarks/results/embed-backends-msmarco-1m.json`,
+  `scripts/embed_backends.py`):
+  - Throughput: sentence-transformers on MPS embeds 769 passages/s; the CPU
+    backends manage 125 (PyTorch) and 18 (ONNX) passages/s.
+  - Query latency: the ONNX CPU backend embeds a single query at p50 5.2 ms.
+  - Agreement: its vectors match the GPU ones (min cosine 0.999997). That's why
+    queries are embedded on the CPU.
+
+**Scaling a benchmark up.** Every benchmark takes the scale as a parameter:
+
+```bash
+uv run semsearch download msmarco-2m && uv run semsearch ingest msmarco-2m --reuse-from msmarco-1m
+uv run semsearch index msmarco-2m
+uv run semsearch bench recall msmarco-2m --queries 1000 --nprobes 20,40,80,160 --refine 1,4,10 \
+    --index-types IVF_RQ,IVF_HNSW_SQ
+LABEL=msmarco-2m scripts/load_bench.sh msmarco-2m msmarco-2m "1,8,32,64" 30
+uv run semsearch bench relevance fiqa          # more BEIR sets: nfcorpus, fiqa
+uv run semsearch bench report                  # regenerate these tables
+```
 
 ## Design decisions
 

@@ -1,0 +1,79 @@
+{
+  "kind": "embed-backends",
+  "collection": "msmarco-1m",
+  "model": "BAAI/bge-small-en-v1.5",
+  "results": [
+    {
+      "backend": "sentence-transformers",
+      "device": "mps",
+      "passages": 2048,
+      "passages_per_sec": 769.2,
+      "query_ms_p50": 5.77,
+      "query_ms_mean": 20.5
+    },
+    {
+      "backend": "sentence-transformers",
+      "device": "cpu",
+      "passages": 2048,
+      "passages_per_sec": 124.8,
+      "query_ms_p50": 5.89,
+      "query_ms_mean": 6.04,
+      "cosine_vs_first_mean": 1.0,
+      "cosine_vs_first_min": 0.999999
+    },
+    {
+      "backend": "fastembed",
+      "device": "cpu",
+      "passages": 2048,
+      "passages_per_sec": 18.3,
+      "query_ms_p50": 5.2,
+      "query_ms_mean": 5.32,
+      "cosine_vs_first_mean": 0.999999,
+      "cosine_vs_first_min": 0.999997
+    }
+  ],
+  "metadata": {
+    "timestamp": "2026-12-06T19:07:27+00:00",
+    "command": "embed_backends.py msmarco-1m --sample 2048 --queries 50",
+    "seed": 13,
+    "params": {
+      "collection": "msmarco-1m",
+      "sample": 2048,
+      "queries": 50,
+      "batch_size": 128,
+      "threads": 4,
+      "seed": 13,
+      "backends": "sentence-transformers:mps,sentence-transformers:cpu,fastembed:cpu"
+    },
+    "hardware": {
+      "machine": "arm64",
+      "system": "Darwin 27.2.0",
+      "python": "3.14.0",
+      "cpu_count": 10,
+      "chip": "Apple M5",
+      "ram_gb": 16,
+      "os": "macOS 27.2.1"
+    },
+    "load_avg": [
+      26.58,
+      12.47,
+      31.84
+    ],
+    "versions": {
+      "semantic-search-at-scale": "0.1.0",
+      "lancedb": "0.42.1",
+      "pylance": "15.0.0",
+      "tantivy": "0.27.0",
+      "numpy": "2.5.5",
+      "pyarrow": "26.0.1",
+      "fastembed": "0.9.1",
+      "onnxruntime": "1.32.0",
+      "torch": "2.15.0",
+      "sentence-transformers": "6.3.0"
+    },
+    "git": {
+      "commit": "ea4c391",
+      "dirty": false
+    }
+  }
+}

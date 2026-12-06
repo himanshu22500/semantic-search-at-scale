@@ -1,0 +1,97 @@
+{
+  "kind": "ingest",
+  "collection": "msmarco-100k",
+  "summary": {
+    "docs": 100000,
+    "chunks": 100001,
+    "shards": 7,
+    "chunk_words": 256,
+    "chunk_overlap": 32,
+    "shard_size": 16384,
+    "chunk_seconds": 1.039,
+    "embedding": {
+      "model": "BAAI/bge-small-en-v1.5",
+      "dim": 384,
+      "dtype": "float16",
+      "backend": "auto",
+      "device": "mps",
+      "batch_size": 128,
+      "complete": true,
+      "shards_embedded": 7,
+      "shards_reused": 0,
+      "reused_from": [],
+      "chunks_embedded": 100001,
+      "chunks_reused": 0,
+      "embed_seconds": 121.434,
+      "chunks_per_sec": 823.5,
+      "docs_per_sec": 823.5,
+      "wall_seconds": 121.563,
+      "wall_chunks_per_sec": 822.6,
+      "wall_docs_per_sec": 822.6
+    },
+    "vector_index": {
+      "rows": 100001,
+      "index_type": "IVF_RQ",
+      "num_partitions": 316,
+      "num_sub_vectors": null,
+      "load_seconds": 0.3,
+      "index_seconds": 2.4,
+      "scalar_index_seconds": 0.05,
+      "disk_bytes": 218322416,
+      "disk_mib": 208.2,
+      "updated_after_build": false
+    },
+    "bm25": {
+      "chunks": 100001,
+      "seconds": 0.83,
+      "chunks_per_sec": 119766.6,
+      "disk_bytes": 38541494,
+      "disk_mib": 36.8
+    },
+    "hardware": {
+      "chip": "Apple M5",
+      "cpu_count": 10,
+      "machine": "arm64",
+      "os": "macOS 27.2.1",
+      "python": "3.14.0",
+      "ram_gb": 16,
+      "system": "Darwin 27.2.0"
+    }
+  },
+  "metadata": {
+    "timestamp": "2026-12-06T19:04:52+00:00",
+    "command": "semsearch bench ingest msmarco-100k",
+    "seed": null,
+    "params": null,
+    "hardware": {
+      "machine": "arm64",
+      "system": "Darwin 27.2.0",
+      "python": "3.14.0",
+      "cpu_count": 10,
+      "chip": "Apple M5",
+      "ram_gb": 16,
+      "os": "macOS 27.2.1"
+    },
+    "load_avg": [
+      5.24,
+      7.08,
+      34.4
+    ],
+    "versions": {
+      "semantic-search-at-scale": "0.1.0",
+      "lancedb": "0.42.1",
+      "pylance": "15.0.0",
+      "tantivy": "0.27.0",
+      "numpy": "2.5.5",
+      "pyarrow": "26.0.1",
+      "fastembed": "0.9.1",
+      "onnxruntime": "1.32.0",
+      "torch": "2.15.0",
+      "sentence-transformers": "6.3.0"
+    },
+    "git": {
+      "commit": "ea4c391",
+      "dirty": false
+    }
+  }
+}
