@@ -1,10 +1,11 @@
-"""Reciprocal rank fusion, checked against hand-computed scores."""
+"""Reciprocal rank fusion, checked against hand-computed scores, and the merge
+of one retriever's lists from several shards."""
 
 from __future__ import annotations
 
 import pytest
 
-from semsearch.fusion import DEFAULT_K, rrf
+from semsearch.fusion import DEFAULT_K, merge_by_score, rrf
 from semsearch.hits import Hit
 
 
@@ -122,3 +123,116 @@ def test_empty_inputs():
     assert rrf({}) == []
     assert rrf({"a": [], "b": []}) == []
     assert ids(rrf({"a": [], "b": [hit(3)]})) == [3]
+
+
+# --- shards --------------------------------------------------------------------- #
+
+
+def shard_hit(shard: str, chunk_id: int, score: float, name: str = "vector") -> Hit:
+    return Hit(
+        chunk_id=chunk_id,
+        doc_id=f"{shard}-d{chunk_id}",
+        score=score,
+        ranks={name: chunk_id + 1},
+        scores={name: score},
+        shard=shard,
+    )
+
+
+def keys(hits: list[Hit]) -> list[tuple[str, int]]:
+    return [(h.shard, h.chunk_id) for h in hits]
+
+
+def test_rrf_keeps_equal_chunk_ids_from_different_shards_apart():
+    # Chunk ids are numbered per collection: s0's chunk 1 is not s1's chunk 1.
+    a = [shard_hit("s0", 1, 0.9), shard_hit("s1", 1, 0.8)]
+    b = [shard_hit("s1", 1, 0.7, "bm25")]
+    fused = rrf({"vector": a, "bm25": b})
+    assert keys(fused) == [("s1", 1), ("s0", 1)]
+    by_key = {(h.shard, h.chunk_id): h for h in fused}
+    assert by_key[("s1", 1)].ranks == {"vector": 2, "bm25": 1}
+    assert by_key[("s0", 1)].ranks == {"vector": 1}
+    assert by_key[("s1", 1)].score == pytest.approx(1 / 62 + 1 / 61)
+
+
+def test_merge_by_score_orders_all_shards_by_raw_score():
+    s0 = [shard_hit("s0", 0, 0.9), shard_hit("s0", 1, 0.5), shard_hit("s0", 2, 0.1)]
+    s1 = [shard_hit("s1", 0, 0.7), shard_hit("s1", 1, 0.6)]
+    merged = merge_by_score("vector", [s0, s1])
+    assert keys(merged) == [("s0", 0), ("s1", 0), ("s1", 1), ("s0", 1), ("s0", 2)]
+    # ranks are renumbered across shards; scores are the raw retriever scores
+    assert [h.ranks for h in merged] == [{"vector": r} for r in range(1, 6)]
+    assert [h.score for h in merged] == [0.9, 0.7, 0.6, 0.5, 0.1]
+    assert [h.scores["vector"] for h in merged] == [0.9, 0.7, 0.6, 0.5, 0.1]
+
+
+def test_merge_by_score_cuts_to_the_limit():
+    s0 = [shard_hit("s0", i, 1.0 - i / 10) for i in range(5)]
+    s1 = [shard_hit("s1", i, 0.95 - i / 10) for i in range(5)]
+    merged = merge_by_score("vector", [s0, s1], limit=3)
+    assert keys(merged) == [("s0", 0), ("s1", 0), ("s0", 1)]
+
+
+def test_merge_by_score_ties_keep_shard_then_rank_order():
+    s0 = [shard_hit("s0", 0, 0.5, "bm25"), shard_hit("s0", 1, 0.5, "bm25")]
+    s1 = [shard_hit("s1", 0, 0.5, "bm25")]
+    merged = merge_by_score("bm25", [s1, s0])
+    assert keys(merged) == [("s1", 0), ("s0", 0), ("s0", 1)]
+
+
+def test_merge_by_score_does_not_change_the_input():
+    s0 = [shard_hit("s0", 3, 0.4)]
+    merged = merge_by_score("vector", [[shard_hit("s1", 0, 0.9)], s0])
+    assert merged[1].ranks == {"vector": 2}
+    assert s0[0].ranks == {"vector": 4}
+    assert merged[1] is not s0[0]
+
+
+def test_merge_by_score_falls_back_to_the_hit_score():
+    hits = [
+        Hit(chunk_id=1, doc_id="a", score=0.2),
+        Hit(chunk_id=2, doc_id="b", score=0.8),
+    ]
+    assert [h.chunk_id for h in merge_by_score("x", [hits])] == [2, 1]
+
+
+def test_merge_by_score_of_nothing():
+    assert merge_by_score("bm25", []) == []
+    assert merge_by_score("bm25", [[], []]) == []
+
+
+def test_merge_then_fuse_equals_fusing_one_collection():
+    """Per-retriever lists split across shards, merged by score, then fused,
+    give the ranking that fusing the unsplit lists gives."""
+    vector = [(0, 0.9), (1, 0.8), (2, 0.7), (3, 0.6), (4, 0.5), (5, 0.4)]
+    bm25 = [(4, 12.0), (2, 9.0), (0, 7.5), (5, 3.0), (1, 2.0)]
+    owner = {0: "s0", 1: "s1", 2: "s1", 3: "s0", 4: "s1", 5: "s0"}
+
+    def hits(rows, name, shard=None):
+        return [
+            Hit(
+                chunk_id=c,
+                doc_id=f"d{c}",
+                score=s,
+                ranks={name: i},
+                scores={name: s},
+                shard=owner[c] if shard else "",
+            )
+            for i, (c, s) in enumerate(rows, start=1)
+            if shard is None or owner[c] == shard
+        ]
+
+    single = rrf({"bm25": hits(bm25, "bm25"), "vector": hits(vector, "vector")})
+    merged = {
+        name: merge_by_score(name, [hits(rows, name, "s0"), hits(rows, name, "s1")])
+        for name, rows in (("bm25", bm25), ("vector", vector))
+    }
+    sharded = rrf(merged)
+    assert [h.doc_id for h in sharded] == [h.doc_id for h in single]
+    assert [h.score for h in sharded] == pytest.approx([h.score for h in single])
+    assert [h.ranks for h in sharded] == [h.ranks for h in single]
+
+
+def test_hit_to_dict_names_the_shard_only_in_sharded_search():
+    assert "shard" not in Hit(chunk_id=1, doc_id="a").to_dict()
+    assert Hit(chunk_id=1, doc_id="a", shard="s1").to_dict()["shard"] == "s1"

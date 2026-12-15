@@ -21,9 +21,13 @@ class Hit:
     # {"bm25": 3, "vector": 1}: shows why a fused result ranks where it does.
     ranks: dict[str, int] = field(default_factory=dict)
     scores: dict[str, float] = field(default_factory=dict)
+    # The shard that returned this hit, in sharded search; empty otherwise.
+    # ``chunk_id`` is unique within a collection, so across shards a chunk is
+    # identified by ``(shard, chunk_id)``.
+    shard: str = ""
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "chunk_id": self.chunk_id,
             "doc_id": self.doc_id,
             "chunk_no": self.chunk_no,
@@ -35,6 +39,9 @@ class Hit:
             "ranks": self.ranks,
             "scores": self.scores,
         }
+        if self.shard:
+            data["shard"] = self.shard
+        return data
 
 
 def dedupe_docs(hits: list[Hit]) -> list[Hit]:
