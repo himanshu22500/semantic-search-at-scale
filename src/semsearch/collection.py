@@ -7,6 +7,7 @@ data/collections/<name>/
   emb/shard-00000.npy ...          embeddings.json           (ingest: embed)
   lance/                           vector.json               (index: vector)
   bm25/                            bm25.json                 (index: bm25)
+  shard.json                       (a shard of another collection: sharding.py)
 ```
 
 Chunk shard ``i`` and embedding shard ``i`` hold the same rows in the same
@@ -120,6 +121,11 @@ class Collection:
     def bm25_json(self) -> Path:
         return self.root / "bm25.json"
 
+    # sharding: which collection this one is a shard of, and which shard
+    @property
+    def shard_json(self) -> Path:
+        return self.root / "shard.json"
+
     def shard_names(self) -> list[str]:
         manifest = read_json(self.chunks_json)
         if not manifest:
@@ -144,7 +150,7 @@ class Collection:
             yield np.load(self.emb_shard(name), mmap_mode="r")
 
     def info(self) -> dict:
-        return {
+        info = {
             "name": self.name,
             "dataset": read_json(self.dataset_json),
             "chunks": read_json(self.chunks_json),
@@ -152,6 +158,10 @@ class Collection:
             "vector": read_json(self.vector_json),
             "bm25": read_json(self.bm25_json),
         }
+        shard = read_json(self.shard_json)
+        if shard:
+            info["shard"] = shard
+        return info
 
 
 def _summary(manifest: dict | None) -> dict | None:

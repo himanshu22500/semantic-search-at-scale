@@ -28,6 +28,22 @@ def _collection(name: str) -> Collection:
     return Collection.open(get_settings().data_dir, name)
 
 
+SHARD_HELP = "i/N: work on shard i (0-based) of N, the collection <name>-shard-i-of-N"
+
+
+def _shard_name(name: str, shard: str | None) -> str:
+    """The collection a ``--shard i/N`` option names."""
+    if not shard:
+        return name
+    from semsearch.sharding import parse_shard, shard_collection_name
+
+    try:
+        index, count = parse_shard(shard)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--shard") from None
+    return shard_collection_name(name, index, count)
+
+
 @app.command()
 def download(name: str) -> None:
     """Download a collection: scifact | nfcorpus | fiqa | msmarco-<N> (100k, 1m)."""
@@ -57,12 +73,25 @@ def ingest(
     reuse_from: str | None = typer.Option(
         None, help="comma-separated collections whose identical shards to reuse"
     ),
+    shard: str | None = typer.Option(
+        None, help=SHARD_HELP + ": split off its documents, then ingest them"
+    ),
 ) -> None:
     """Normalise, chunk and embed a collection, in resumable shards."""
     from semsearch.embed import load_embedder
     from semsearch.ingest import embed, prepare
 
     settings = get_settings()
+    if shard:
+        from semsearch.sharding import parse_shard, split_corpus
+
+        target = _shard_name(name, shard)
+        split = split_corpus(_collection(name), *parse_shard(shard), force=force)
+        typer.echo(
+            f"shard {shard}: {split['n_docs']:,} of {split['source_docs']:,} docs "
+            f"of {name} -> {target}"
+        )
+        name = target
     collection = _collection(name)
     chunks = prepare(
         collection,
@@ -123,12 +152,13 @@ def index(
     sub_vectors: int | None = typer.Option(None, help="PQ sub-vectors (default dim/8)"),
     vector: bool = typer.Option(True, help="build the vector index"),
     bm25: bool = typer.Option(True, help="build the BM25 index"),
+    shard: str | None = typer.Option(None, help=SHARD_HELP),
 ) -> None:
     """Build the vector (LanceDB) and keyword (tantivy BM25) indexes."""
     from semsearch import bm25 as bm25_index
     from semsearch import vector_index
 
-    collection = _collection(name)
+    collection = _collection(_shard_name(name, shard))
     if bm25:
         manifest = bm25_index.build(collection)
         typer.echo(
@@ -151,8 +181,13 @@ def index(
 
 
 @app.command()
-def build(name: str, max_rate: float = typer.Option(0.0)) -> None:
+def build(
+    name: str,
+    max_rate: float = typer.Option(0.0),
+    shard: str | None = typer.Option(None, help=SHARD_HELP),
+) -> None:
     """download + ingest + index, skipping what's already done."""
+    _shard_name(name, shard)  # a bad --shard fails before the download
     collection = _collection(name)
     if not collection.corpus.exists():
         download(name)
@@ -165,6 +200,7 @@ def build(name: str, max_rate: float = typer.Option(0.0)) -> None:
         limit_shards=None,
         force=False,
         reuse_from=None,
+        shard=shard,
     )
     index(
         name,
@@ -173,6 +209,7 @@ def build(name: str, max_rate: float = typer.Option(0.0)) -> None:
         sub_vectors=None,
         vector=True,
         bm25=True,
+        shard=shard,
     )
 
 
