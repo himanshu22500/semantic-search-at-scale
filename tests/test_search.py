@@ -22,7 +22,13 @@ from semsearch.embed import (
 )
 from semsearch.filters import Filters
 from semsearch.rerank import OverlapReranker, load_reranker
-from semsearch.search import MODES, SearchEngine, SearchParams, open_engine
+from semsearch.search import (
+    MODES,
+    SearchEngine,
+    SearchParams,
+    open_engine,
+    search_depth,
+)
 
 QUERY = "espresso coffee pressure"
 # d6 leads the first-stage retrievers, but d5's text shares more query words
@@ -357,6 +363,54 @@ def test_result_to_dict(engine):
         "ranks",
         "scores",
     }
+
+
+# --- retrieval alone (what a shard answers) ------------------------------------- #
+
+
+def test_search_depth():
+    assert search_depth(SearchParams(k=10, candidates=100)) == 100
+    assert search_depth(SearchParams(k=10, offset=995, candidates=100)) == 1005
+    assert search_depth(SearchParams(rerank=True, rerank_depth=300)) == 300
+    assert search_depth(SearchParams(rerank=False, rerank_depth=300)) == 100
+
+
+def test_retrieve_returns_each_retrievers_list_unfused(engine):
+    params = SearchParams(mode="hybrid", candidates=6, k=3)
+    retrieval = engine.retrieve(QUERY, params)
+    assert list(retrieval.lists) == ["bm25", "vector"]  # fusion order
+    for name in ("bm25", "vector"):
+        alone = search(engine, mode=name, k=6, candidates=6).hits
+        assert chunk_ids(retrieval.lists[name]) == chunk_ids(alone), name
+        assert [h.ranks for h in retrieval.lists[name]] == [
+            {name: r} for r in range(1, len(alone) + 1)
+        ]
+    assert set(retrieval.timings_ms) == {"embed", "ann", "bm25", "total"}
+
+
+@pytest.mark.parametrize("mode", ["bm25", "vector"])
+def test_retrieve_runs_one_retriever_per_single_mode(engine, mode):
+    retrieval = engine.retrieve(QUERY, SearchParams(mode=mode), depth=4)
+    assert list(retrieval.lists) == [mode]
+    # BM25 returns only the chunks that contain a query word (two here)
+    assert len(retrieval.lists[mode]) == (2 if mode == "bm25" else 4)
+    assert set(retrieval.timings_ms) == STAGES[mode]
+
+
+def test_retrieve_applies_filters_and_depth(engine):
+    params = SearchParams(mode="hybrid", filters=Filters(source=["food"]))
+    retrieval = engine.retrieve(QUERY, params, depth=2)
+    for hits in retrieval.lists.values():
+        assert 0 < len(hits) <= 2
+        assert {h.source for h in hits} == {"food"}
+    body = retrieval.to_dict()
+    assert set(body) == {"lists", "timings_ms"}
+    assert set(body["lists"]["bm25"][0]) >= {"chunk_id", "doc_id", "ranks", "scores"}
+
+
+def test_retrieve_rejects_a_bad_mode(engine):
+    with pytest.raises(ValueError, match="mode"):
+        engine.retrieve(QUERY, SearchParams(mode="semantic"))
 
 
 def test_open_engine_loads_the_collections_embedder(indexed):

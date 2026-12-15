@@ -2,6 +2,8 @@
 
 - ``GET|POST /api/search``: one query; the same fields as a query string or a
   JSON body, so a search is a shareable URL or a typed request.
+- ``POST /api/retrieve``: each retriever's ranked candidates, unfused; what a
+  shard returns to a router (``semsearch serve --shards``).
 - ``GET /api/collection``: what is downloaded, embedded and indexed.
 - ``POST /api/documents`` and ``/api/documents/delete``: writes (admin keys).
 - ``GET /healthz``, ``/readyz``, ``/metrics``: liveness, readiness and
@@ -25,6 +27,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -70,6 +73,9 @@ MAX_K = 100
 MAX_OFFSET = 1000
 MAX_FILTER_VALUES = 100
 MAX_DOCUMENTS = 1000
+# Deepest per-retriever list /api/retrieve returns: a router asks each shard
+# for max(offset + k, candidates, rerank_depth) chunks.
+MAX_DEPTH = 2000
 
 FilterValue = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)
@@ -94,18 +100,13 @@ def _split_values(value: Any) -> Any:
     return values
 
 
-class SearchRequest(BaseModel):
-    """The query string of ``GET /api/search`` and the body of ``POST``."""
+class _Filtered(BaseModel):
+    """The metadata filters a search or a retrieval takes."""
 
     # Strip first, so a whitespace-only query fails ``min_length``; unknown
     # fields are errors, so a typo (``top_k``) isn't silently ignored.
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
-    q: str = Field(min_length=1, max_length=MAX_QUERY_CHARS)
-    mode: Literal["bm25", "vector", "hybrid"] = "hybrid"
-    k: int = Field(default=10, ge=1, le=MAX_K)
-    offset: int = Field(default=0, ge=0, le=MAX_OFFSET)
-    rerank: bool = False
     source: list[FilterValue] = Field(
         default_factory=list, max_length=MAX_FILTER_VALUES
     )
@@ -114,15 +115,43 @@ class SearchRequest(BaseModel):
     )
     min_words: int | None = Field(default=None, ge=0)
     max_words: int | None = Field(default=None, ge=0)
-    group_by_doc: bool = False
-    # Unset tuning knobs fall back to the server's settings.
-    candidates: int | None = Field(default=None, ge=10, le=1000)
-    nprobes: int | None = Field(default=None, ge=1, le=1000)
 
     @field_validator("source", "doc_id", mode="before")
     @classmethod
     def _split(cls, value: Any) -> Any:
         return _split_values(value)
+
+    def filters(self) -> Filters:
+        return Filters(
+            source=self.source,
+            doc_id=self.doc_id,
+            min_words=self.min_words,
+            max_words=self.max_words,
+        )
+
+
+class SearchRequest(_Filtered):
+    """The query string of ``GET /api/search`` and the body of ``POST``."""
+
+    q: str = Field(min_length=1, max_length=MAX_QUERY_CHARS)
+    mode: Literal["bm25", "vector", "hybrid"] = "hybrid"
+    k: int = Field(default=10, ge=1, le=MAX_K)
+    offset: int = Field(default=0, ge=0, le=MAX_OFFSET)
+    rerank: bool = False
+    group_by_doc: bool = False
+    # Unset tuning knobs fall back to the server's settings.
+    candidates: int | None = Field(default=None, ge=10, le=1000)
+    nprobes: int | None = Field(default=None, ge=1, le=1000)
+
+
+class RetrieveRequest(_Filtered):
+    """The body of ``POST /api/retrieve``: a query, its filters and how many
+    chunks each retriever returns."""
+
+    q: str = Field(min_length=1, max_length=MAX_QUERY_CHARS)
+    mode: Literal["bm25", "vector", "hybrid"] = "hybrid"
+    depth: int = Field(default=100, ge=1, le=MAX_DEPTH)
+    nprobes: int | None = Field(default=None, ge=1, le=1000)
 
 
 class Document(BaseModel):
@@ -233,32 +262,30 @@ Engine = Annotated[SearchEngine, Depends(_engine)]
 # --- handlers -----------------------------------------------------------------
 
 
-async def _search(request: Request, engine: SearchEngine, req: SearchRequest) -> dict:
-    state = request.app.state
-    settings: Settings = state.settings
-    # The engine skips a stage it can't run; the API refuses instead, so a
-    # caller never mistakes unreranked results for reranked ones.
-    if req.rerank and engine.reranker is None:
+def _check_capabilities(
+    req: SearchRequest | RetrieveRequest, reranker: Any, vectors: bool
+) -> None:
+    """The engine skips a stage it can't run; the API refuses instead, so a
+    caller never mistakes unreranked results for reranked ones."""
+    if getattr(req, "rerank", False) and reranker is None:
         raise HTTPException(
             400,
             "rerank=true, but this server has no reranker loaded "
             "(it was started with --no-rerank)",
         )
-    if req.mode != "bm25" and engine.embedder is None:
+    if req.mode != "bm25" and not vectors:
         raise HTTPException(
             400, f"mode={req.mode} needs vector search, which this server lacks"
         )
-    params = SearchParams(
+
+
+def _search_params(req: SearchRequest, settings: Settings) -> SearchParams:
+    return SearchParams(
         k=req.k,
         offset=req.offset,
         mode=req.mode,
         rerank=req.rerank,
-        filters=Filters(
-            source=req.source,
-            doc_id=req.doc_id,
-            min_words=req.min_words,
-            max_words=req.max_words,
-        ),
+        filters=req.filters(),
         candidates=settings.candidates if req.candidates is None else req.candidates,
         rerank_depth=settings.rerank_depth,
         rrf_k=settings.rrf_k,
@@ -266,6 +293,12 @@ async def _search(request: Request, engine: SearchEngine, req: SearchRequest) ->
         refine_factor=settings.refine_factor,
         group_by_doc=req.group_by_doc,
     )
+
+
+async def _run_search(request: Request, func: Callable[..., Any], *args: Any) -> Any:
+    """Run a search on a worker thread, within the request timeout."""
+    state = request.app.state
+    settings: Settings = state.settings
     try:
         with anyio.fail_after(settings.request_timeout_s):
             # Waiting for a free worker counts against the timeout, so an
@@ -274,7 +307,7 @@ async def _search(request: Request, engine: SearchEngine, req: SearchRequest) ->
             # while the slot went to the next request, and the bound on
             # concurrent searches would no longer hold.
             result = await anyio.to_thread.run_sync(
-                engine.search, req.q, params, limiter=state.search_limiter
+                func, *args, limiter=state.search_limiter
             )
             await anyio.lowlevel.checkpoint()  # late is still a timeout
     except TimeoutError:
@@ -283,8 +316,22 @@ async def _search(request: Request, engine: SearchEngine, req: SearchRequest) ->
         ) from None
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    return result
+
+
+async def _search(request: Request, engine: SearchEngine, req: SearchRequest) -> dict:
+    _check_capabilities(req, engine.reranker, engine.embedder is not None)
+    params = _search_params(req, request.app.state.settings)
+    result = await _run_search(request, engine.search, req.q, params)
+    return {
+        **_search_response(req, engine.collection.name, result.hits),
+        **result.to_dict(),
+    }
+
+
+def _search_response(req: SearchRequest, collection: str, hits: list) -> dict:
     end = req.offset + req.k
-    full_page = len(result.hits) == req.k
+    full_page = len(hits) == req.k
     return {
         "query": req.q,
         "mode": req.mode,
@@ -292,8 +339,30 @@ async def _search(request: Request, engine: SearchEngine, req: SearchRequest) ->
         "offset": req.offset,
         "next_offset": end if full_page and end <= MAX_OFFSET else None,
         "rerank": req.rerank,
+        "collection": collection,
+    }
+
+
+async def _retrieve(
+    request: Request, engine: SearchEngine, req: RetrieveRequest
+) -> dict:
+    _check_capabilities(req, engine.reranker, engine.embedder is not None)
+    settings: Settings = request.app.state.settings
+    params = SearchParams(
+        mode=req.mode,
+        filters=req.filters(),
+        nprobes=settings.nprobes if req.nprobes is None else req.nprobes,
+        refine_factor=settings.refine_factor,
+    )
+    retrieval = await _run_search(
+        request, partial(engine.retrieve, depth=req.depth), req.q, params
+    )
+    return {
+        "query": req.q,
+        "mode": req.mode,
+        "depth": req.depth,
         "collection": engine.collection.name,
-        **result.to_dict(),
+        **retrieval.to_dict(),
     }
 
 
@@ -496,6 +565,10 @@ def create_app(
     @api.post("/search")
     async def search_post(req: SearchRequest, engine: Engine, request: Request) -> dict:
         return await _search(request, engine, req)
+
+    @api.post("/retrieve")
+    async def retrieve(req: RetrieveRequest, engine: Engine, request: Request) -> dict:
+        return await _retrieve(request, engine, req)
 
     @api.get("/collection")
     def collection(engine: Engine) -> dict:

@@ -2,6 +2,11 @@
 
 ``mode`` is ``bm25``, ``vector`` or ``hybrid``. Every response carries the time
 each stage took, so latency can be broken down, not only totalled.
+
+``SearchEngine.retrieve`` runs the retrieval stages alone and returns each
+retriever's ranked list unfused: it is what a shard answers to a router
+(``router.py``), which merges the lists of every shard and then fuses, reranks
+and pages them as ``search`` does for one collection.
 """
 
 from __future__ import annotations
@@ -49,6 +54,59 @@ class SearchResult:
             "hits": [h.to_dict() for h in self.hits],
             "timings_ms": self.timings_ms,
         }
+
+
+@dataclass
+class Retrieval:
+    """Each retriever's ranked list, unfused, e.g. ``{"bm25": [...], "vector":
+    [...]}``, and the time each retrieval stage took."""
+
+    lists: dict[str, list[Hit]]
+    timings_ms: dict[str, float] = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {
+            "lists": {
+                name: [h.to_dict() for h in hits] for name, hits in self.lists.items()
+            },
+            "timings_ms": self.timings_ms,
+        }
+
+
+def search_depth(params: SearchParams) -> int:
+    """How deep each retriever goes: enough for fusion, the rerank stage and
+    the requested page (and for k distinct documents when chunks are grouped)."""
+    depth = max(params.offset + params.k, params.candidates)
+    if params.rerank:
+        depth = max(depth, params.rerank_depth)
+    return depth
+
+
+def rerank_hits(
+    reranker: Reranker | None,
+    query: str,
+    hits: list[Hit],
+    params: SearchParams,
+    stages: Stages,
+) -> list[Hit]:
+    """The rerank stage, when asked for and a reranker is loaded.
+
+    A reranked query pages through one fixed list: the top `rerank_depth` fused
+    hits in cross-encoder order. Hits below it are dropped rather than appended
+    in fused order, so a page never mixes the two orders and every page is a
+    slice of the same ranking."""
+    if not (params.rerank and reranker is not None and hits):
+        return hits
+    with stages.stage("rerank"):
+        head = hits[: params.rerank_depth]
+        scores = reranker.score(query, [h.text for h in head])
+        for hit, score in zip(head, scores, strict=True):
+            hit.scores["rerank"] = score
+            hit.score = score
+        head.sort(key=lambda h: -h.score)
+        for rank, hit in enumerate(head, start=1):
+            hit.ranks["rerank"] = rank
+    return head
 
 
 class SearchEngine:
@@ -101,52 +159,56 @@ class SearchEngine:
         with stages.stage("bm25"):
             return self.bm25.search(query, depth, filters=params.filters)
 
-    def search(self, query: str, params: SearchParams | None = None) -> SearchResult:
-        params = params or SearchParams()
+    def _retrieve(
+        self, query: str, params: SearchParams, depth: int, stages: Stages
+    ) -> dict[str, list[Hit]]:
         if params.mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
+        if params.mode == "bm25":
+            return {"bm25": self._bm25_hits(query, params, depth, stages)}
+        if params.mode == "vector":
+            return {"vector": self._vector_hits(query, params, depth, stages)}
+        if self._pool:
+            bm25_future = self._pool.submit(
+                self._bm25_hits, query, params, depth, stages
+            )
+            vector_hits = self._vector_hits(query, params, depth, stages)
+            bm25_hits = bm25_future.result()
+        else:
+            bm25_hits = self._bm25_hits(query, params, depth, stages)
+            vector_hits = self._vector_hits(query, params, depth, stages)
+        return {"bm25": bm25_hits, "vector": vector_hits}
+
+    def retrieve(
+        self,
+        query: str,
+        params: SearchParams | None = None,
+        *,
+        depth: int | None = None,
+    ) -> Retrieval:
+        """The retrieval stages alone: each retriever's top ``depth`` chunks
+        (default: what ``search`` would fetch for ``params``), unfused. In
+        hybrid mode BM25 and the vector search run side by side."""
+        params = params or SearchParams()
         stages = Stages()
         started = time.perf_counter()
-        # How deep each retriever goes: enough for fusion, the rerank stage and
-        # the requested page (and for k distinct documents when chunks are
-        # grouped).
-        wanted = params.offset + params.k
-        depth = max(wanted, params.candidates)
-        if params.rerank:
-            depth = max(depth, params.rerank_depth)
+        lists = self._retrieve(
+            query, params, search_depth(params) if depth is None else depth, stages
+        )
+        stages.timings_ms["total"] = round((time.perf_counter() - started) * 1000, 3)
+        return Retrieval(lists=lists, timings_ms=stages.timings_ms)
 
-        if params.mode == "bm25":
-            hits = self._bm25_hits(query, params, depth, stages)
-        elif params.mode == "vector":
-            hits = self._vector_hits(query, params, depth, stages)
-        else:
-            if self._pool:
-                bm25_future = self._pool.submit(
-                    self._bm25_hits, query, params, depth, stages
-                )
-                vector_hits = self._vector_hits(query, params, depth, stages)
-                bm25_hits = bm25_future.result()
-            else:
-                bm25_hits = self._bm25_hits(query, params, depth, stages)
-                vector_hits = self._vector_hits(query, params, depth, stages)
+    def search(self, query: str, params: SearchParams | None = None) -> SearchResult:
+        params = params or SearchParams()
+        stages = Stages()
+        started = time.perf_counter()
+        lists = self._retrieve(query, params, search_depth(params), stages)
+        if params.mode == "hybrid":
             with stages.stage("fuse"):
-                hits = rrf({"bm25": bm25_hits, "vector": vector_hits}, k=params.rrf_k)
-
-        if params.rerank and self.reranker is not None and hits:
-            # A reranked query pages through one fixed list: the top
-            # `rerank_depth` fused hits in cross-encoder order. Hits below it are
-            # dropped rather than appended in fused order, so a page never mixes
-            # the two orders and every page is a slice of the same ranking.
-            with stages.stage("rerank"):
-                head = hits[: params.rerank_depth]
-                scores = self.reranker.score(query, [h.text for h in head])
-                for hit, score in zip(head, scores, strict=True):
-                    hit.scores["rerank"] = score
-                    hit.score = score
-                head.sort(key=lambda h: -h.score)
-                for rank, hit in enumerate(head, start=1):
-                    hit.ranks["rerank"] = rank
-                hits = head
+                hits = rrf(lists, k=params.rrf_k)
+        else:
+            hits = lists[params.mode]
+        hits = rerank_hits(self.reranker, query, hits, params, stages)
         if params.group_by_doc:
             hits = dedupe_docs(hits)
         stages.timings_ms["total"] = round((time.perf_counter() - started) * 1000, 3)

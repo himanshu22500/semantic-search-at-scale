@@ -286,6 +286,72 @@ def test_an_unhandled_error_is_a_json_500_with_the_request_id(engine, monkeypatc
     assert "corrupted" not in response.text  # internals stay in the log
 
 
+# --- retrieve (what a shard answers to a router) -------------------------------
+
+
+def test_retrieve_returns_unfused_lists_per_retriever(client):
+    response = client.post("/api/retrieve", json={"q": QUERY, "depth": 4})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == {"query", "mode", "depth", "collection", "lists", "timings_ms"}
+    assert (body["mode"], body["depth"], body["collection"]) == ("hybrid", 4, "tiny")
+    assert list(body["lists"]) == ["bm25", "vector"]
+    assert len(body["lists"]["vector"]) == 4
+    assert len(body["lists"]["bm25"]) == 2  # only d6 and d12 contain a query word
+    for name, hits in body["lists"].items():
+        assert set(hits[0]) == HIT_KEYS
+        assert [h["ranks"] for h in hits] == [
+            {name: r} for r in range(1, len(hits) + 1)
+        ]
+    assert {"embed", "ann", "bm25", "total"} <= set(body["timings_ms"])
+    # the same chunks a single-retriever search returns, in the same order
+    for name in ("bm25", "vector"):
+        alone = _search(client, q=QUERY, mode=name, k=4)
+        assert [h["chunk_id"] for h in body["lists"][name]] == [
+            h["chunk_id"] for h in alone["hits"]
+        ]
+
+
+def test_retrieve_passes_filters_and_one_mode(client):
+    body = client.post(
+        "/api/retrieve",
+        json={"q": QUERY, "mode": "bm25", "source": "food,misc", "depth": 50},
+    ).json()
+    assert list(body["lists"]) == ["bm25"]
+    assert {h["source"] for h in body["lists"]["bm25"]} <= {"food", "misc"}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"q": QUERY, "depth": 0},
+        {"q": QUERY, "depth": 2001},
+        {"q": QUERY, "k": 5},
+        {"q": " "},
+        {"q": QUERY, "mode": "fuzzy"},
+    ],
+)
+def test_retrieve_validation(client, body):
+    assert client.post("/api/retrieve", json=body).status_code == 422
+
+
+def test_retrieve_is_post_only(client):
+    assert client.get("/api/retrieve", params={"q": QUERY}).status_code == 405
+
+
+def test_retrieve_vector_mode_needs_an_embedder(indexed):
+    engine = SearchEngine(indexed, None)
+    try:
+        with TestClient(create_app(engine, make_settings())) as client:
+            response = client.post("/api/retrieve", json={"q": QUERY})
+            assert response.status_code == 400
+            assert "vector search" in response.json()["detail"]
+            ok = client.post("/api/retrieve", json={"q": QUERY, "mode": "bm25"})
+            assert ok.status_code == 200
+    finally:
+        engine.close()
+
+
 # --- collection and documents -------------------------------------------------
 
 
