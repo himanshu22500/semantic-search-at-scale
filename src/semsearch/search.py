@@ -217,6 +217,38 @@ class SearchEngine:
         return SearchResult(hits=page, timings_ms=stages.timings_ms)
 
 
+def embedding_model(collection: Collection, settings) -> str:
+    """The model a collection was embedded with; its queries need the same."""
+    from semsearch.collection import read_json
+
+    manifest = read_json(collection.embeddings_json) or {}
+    return manifest.get("model", settings.embed_model)
+
+
+def load_query_embedder(model: str, settings) -> Embedder:
+    from semsearch.embed import load_embedder
+
+    backend = "hash" if model.startswith("hash-") else settings.query_embed_backend
+    return load_embedder(
+        model,
+        backend=backend,
+        device=settings.embed_device,
+        batch_size=settings.embed_batch_size,
+        threads=settings.query_threads,
+    )
+
+
+def load_query_reranker(settings) -> Reranker:
+    from semsearch.rerank import load_reranker
+
+    return load_reranker(
+        settings.rerank_model,
+        backend=settings.rerank_backend,
+        device=settings.embed_device,
+        threads=settings.query_threads,
+    )
+
+
 def open_engine(
     collection: Collection,
     *,
@@ -225,30 +257,11 @@ def open_engine(
     with_vectors: bool = True,
 ) -> SearchEngine:
     """An engine with the embedder the collection was embedded with."""
-    from semsearch.collection import read_json
     from semsearch.config import get_settings
-    from semsearch.embed import load_embedder
-    from semsearch.rerank import load_reranker
 
     settings = settings or get_settings()
     embedder = None
     if with_vectors:
-        manifest = read_json(collection.embeddings_json) or {}
-        model = manifest.get("model", settings.embed_model)
-        backend = "hash" if model.startswith("hash-") else settings.query_embed_backend
-        embedder = load_embedder(
-            model,
-            backend=backend,
-            device=settings.embed_device,
-            batch_size=settings.embed_batch_size,
-            threads=settings.query_threads,
-        )
-    reranker = None
-    if rerank:
-        reranker = load_reranker(
-            settings.rerank_model,
-            backend=settings.rerank_backend,
-            device=settings.embed_device,
-            threads=settings.query_threads,
-        )
+        embedder = load_query_embedder(embedding_model(collection, settings), settings)
+    reranker = load_query_reranker(settings) if rerank else None
     return SearchEngine(collection, embedder, reranker)

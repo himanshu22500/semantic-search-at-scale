@@ -12,6 +12,7 @@ from semsearch.embed import HashEmbedder
 from semsearch.ingest import embed, prepare
 from semsearch.rerank import OverlapReranker
 from semsearch.search import SearchEngine
+from semsearch.sharding import shard_collection, split_corpus
 
 
 @pytest.fixture(autouse=True)
@@ -48,11 +49,7 @@ def embedder() -> HashEmbedder:
 @pytest.fixture
 def indexed(tiny, embedder) -> Collection:
     """The tiny corpus chunked, embedded and indexed (BM25 + LanceDB flat)."""
-    prepare(tiny, chunk_words=16, chunk_overlap=4, shard_size=5)
-    embed(tiny, embedder)
-    bm25.build(tiny, heap_mb=16, threads=1)
-    vector_index.build(tiny)
-    return tiny
+    return build_collection(tiny, embedder)
 
 
 @pytest.fixture
@@ -60,3 +57,23 @@ def engine(indexed, embedder):
     engine = SearchEngine(indexed, embedder, OverlapReranker())
     yield engine
     engine.close()
+
+
+def build_collection(collection: Collection, embedder: HashEmbedder) -> Collection:
+    """Chunk, embed and index a collection the way the ``indexed`` fixture does."""
+    prepare(collection, chunk_words=16, chunk_overlap=4, shard_size=5)
+    embed(collection, embedder)
+    bm25.build(collection, heap_mb=16, threads=1)
+    vector_index.build(collection)
+    return collection
+
+
+@pytest.fixture
+def shard_collections(tiny, embedder) -> list[Collection]:
+    """The tiny corpus split by doc_id into two shard collections, each built
+    like ``indexed``: d1, d2, d6 and d7 on shard 0, the rest on shard 1."""
+    shards = []
+    for index in range(2):
+        split_corpus(tiny, index, 2)
+        shards.append(build_collection(shard_collection(tiny, index, 2), embedder))
+    return shards
