@@ -14,6 +14,8 @@ import time
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from opentelemetry.trace import StatusCode
+from prometheus_client import REGISTRY
 
 from semsearch.config import Settings
 from semsearch.embed import HashEmbedder
@@ -264,6 +266,127 @@ def test_router_arguments_are_checked(local_shards):
         ShardRouter(local_shards, min_shards=3)
 
 
+# --- metrics and spans ------------------------------------------------------------- #
+
+
+def sample(name: str, **labels: str) -> float:
+    return REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+def shard_counts(op: str = "search") -> dict[tuple[str, str], float]:
+    return {
+        (shard, status): sample(
+            "semsearch_shard_requests_total", shard=shard, op=op, status=status
+        )
+        for shard in SHARD_NAMES
+        for status in ("ok", "timeout", "error")
+    }
+
+
+def test_metrics_count_each_shard_call_by_outcome(local_shards, monkeypatch):
+    outcomes = ("complete", "partial", "failed")
+    searches = {
+        o: sample("semsearch_sharded_searches_total", outcome=o) for o in outcomes
+    }
+    before = shard_counts()
+    latency = sample(
+        "semsearch_shard_request_seconds_count", shard=SHARD_NAMES[0], op="search"
+    )
+    router = ShardRouter(local_shards, min_shards=1)
+    try:
+        search(router)  # complete
+        local_shards[0].timeout_s = 0.05
+        slow(local_shards[0], 0.3, monkeypatch)
+        search(router)  # partial: shard 0 timed out
+        broken(local_shards[1], monkeypatch)
+        with pytest.raises(ShardsUnavailable):
+            search(router)  # failed: shard 0 timed out, shard 1 failed
+    finally:
+        router.close()
+    after = shard_counts()
+    delta = {
+        key: after[key] - before[key] for key in after if after[key] != before[key]
+    }
+    assert delta == {
+        (SHARD_NAMES[0], "ok"): 1,
+        (SHARD_NAMES[0], "timeout"): 2,
+        (SHARD_NAMES[1], "ok"): 2,
+        (SHARD_NAMES[1], "error"): 1,
+    }
+    for outcome in outcomes:
+        assert sample("semsearch_sharded_searches_total", outcome=outcome) == (
+            searches[outcome] + 1
+        )
+    assert (
+        sample(
+            "semsearch_shard_request_seconds_count", shard=SHARD_NAMES[0], op="search"
+        )
+        == latency + 3
+    )
+
+
+def test_one_span_per_shard_call_under_the_fanout_stage(
+    local_shards, spans, monkeypatch
+):
+    exporter, tracer = spans
+    broken(local_shards[1], monkeypatch)
+    router = ShardRouter(local_shards, min_shards=1)
+    try:
+        with tracer.start_as_current_span("request") as request:
+            search(router, mode="hybrid")
+    finally:
+        router.close()
+    finished = exporter.get_finished_spans()
+    by_name: dict[str, list] = {}
+    for span in finished:
+        by_name.setdefault(span.name, []).append(span)
+    (fanout,) = by_name["semsearch.fanout"]
+    shard_spans = {
+        s.attributes["semsearch.shard"]: s for s in by_name["semsearch.shard"]
+    }
+    assert set(shard_spans) == set(SHARD_NAMES)
+    trace_id = request.get_span_context().trace_id
+    for span in shard_spans.values():
+        assert span.context.trace_id == trace_id
+        assert span.parent.span_id == fanout.context.span_id
+        assert span.attributes["semsearch.shard.kind"] == "local"
+        assert span.attributes["semsearch.shard.op"] == "search"
+    ok, failed = shard_spans[SHARD_NAMES[0]], shard_spans[SHARD_NAMES[1]]
+    assert ok.attributes["semsearch.shard.status"] == "ok"
+    assert ok.status.status_code != StatusCode.ERROR
+    assert failed.attributes["semsearch.shard.status"] == "error"
+    assert failed.status.status_code == StatusCode.ERROR
+    assert failed.status.description == "index files missing"
+    assert any(event.name == "exception" for event in failed.events)
+    # the answering shard's own stages nest under its shard span
+    for stage in ("semsearch.embed", "semsearch.ann", "semsearch.bm25"):
+        (span,) = by_name[stage]
+        assert span.parent.span_id == ok.context.span_id, stage
+    assert {"semsearch.merge", "semsearch.fuse"} <= set(by_name)
+
+
+def test_a_timed_out_shard_span_ends_when_the_router_gives_up(
+    local_shards, spans, monkeypatch
+):
+    exporter, _ = spans
+    local_shards[0].timeout_s = 0.05
+    slow(local_shards[0], 0.3, monkeypatch)
+    router = ShardRouter(local_shards, min_shards=1)
+    try:
+        search(router, mode="bm25")
+        shard_spans = {
+            s.attributes["semsearch.shard"]: s
+            for s in exporter.get_finished_spans()
+            if s.name == "semsearch.shard"
+        }
+    finally:
+        router.close()
+    span = shard_spans[SHARD_NAMES[0]]
+    assert span.attributes["semsearch.shard.status"] == "timeout"
+    assert span.status.description == "no answer within 0.05s"
+    assert (span.end_time - span.start_time) / 1e9 < 0.25
+
+
 # --- remote shards over HTTP ----------------------------------------------------- #
 
 
@@ -353,6 +476,25 @@ def test_remote_shard_requests_carry_the_query_filters_and_key(fake):
     hits = [h for hits in retrieval.lists.values() for h in hits]
     assert hits and {h.shard for h in hits} == {"s1"}
     assert {h.source for h in hits} == {"food"}
+
+
+def test_remote_shards_get_the_trace_context(fake, spans):
+    exporter, tracer = spans
+    router = ShardRouter([remote("s1", "ok.test", fake)])
+    try:
+        with tracer.start_as_current_span("request"):
+            search(router, mode="bm25")
+    finally:
+        router.close()
+    (span,) = [s for s in exporter.get_finished_spans() if s.name == "semsearch.shard"]
+    (request,) = fake.requests
+    version, trace_id, span_id, _ = request.headers["traceparent"].split("-")
+    assert (version, int(trace_id, 16), int(span_id, 16)) == (
+        "00",
+        span.context.trace_id,
+        span.context.span_id,
+    )
+    assert span.attributes["semsearch.shard.kind"] == "remote"
 
 
 @pytest.mark.parametrize(

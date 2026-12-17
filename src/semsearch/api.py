@@ -36,7 +36,8 @@ import anyio.lowlevel
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-from opentelemetry import trace
+from opentelemetry import context as otel_context
+from opentelemetry import propagate, trace
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from starlette.datastructures import Headers, MutableHeaders
@@ -423,6 +424,10 @@ class AccessLogMiddleware:
     path or method, so clients can't blow up label cardinality. The template
     is known once the router has matched (it records the route in the shared
     scope); requests that never reach a route count as ``other``.
+
+    A W3C ``traceparent`` header makes the server span a child of the
+    caller's span: a shard's spans then join the trace of the shard router
+    that called it.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -434,7 +439,8 @@ class AccessLogMiddleware:
             await self.app(scope, receive, send)
             return
         started = time.perf_counter()
-        incoming = Headers(scope=scope).get("x-request-id", "")
+        headers = Headers(scope=scope)
+        incoming = headers.get("x-request-id", "")
         request_id = incoming if _REQUEST_ID.fullmatch(incoming) else uuid.uuid4().hex
         method = scope["method"] if scope["method"] in _METHODS else "other"
         status = 500
@@ -450,6 +456,7 @@ class AccessLogMiddleware:
 
         with self.tracer.start_as_current_span(
             method,
+            context=propagate.extract(headers, context=otel_context.get_current()),
             kind=trace.SpanKind.SERVER,
             attributes={
                 "http.request.method": method,

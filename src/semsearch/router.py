@@ -36,12 +36,20 @@ from typing import Any, Protocol
 
 import httpx
 from opentelemetry import context as otel_context
+from opentelemetry import propagate, trace
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from semsearch.collection import Collection
 from semsearch.fusion import merge_by_score, rrf
 from semsearch.hits import Hit, dedupe_docs
-from semsearch.observability import SEARCHES, Stages
+from semsearch.observability import (
+    SEARCHES,
+    SHARD_REQUESTS,
+    SHARD_SECONDS,
+    SHARDED_SEARCHES,
+    TRACER_NAME,
+    Stages,
+)
 from semsearch.rerank import Reranker
 from semsearch.search import (
     MODES,
@@ -229,7 +237,9 @@ class RemoteShard:
         )
 
     def _post(self, path: str, body: dict, timeout: float) -> dict:
-        response = self.client.post(path, json=body, timeout=timeout)
+        headers: dict[str, str] = {}
+        propagate.inject(headers)  # the shard's spans join the router's trace
+        response = self.client.post(path, json=body, timeout=timeout, headers=headers)
         if response.status_code != 200:
             raise ShardHTTPError(response)
         return response.json()
@@ -407,33 +417,49 @@ class ShardRouter:
 
     def _fan_out(
         self,
+        op: str,
         jobs: Sequence[tuple[Shard, Callable[[], Any]]],
         timeout: Callable[[Shard], float],
     ) -> list[ShardCall]:
         """Run one job per shard in parallel and wait for each up to its
-        timeout, counted from now. Calls come back in the order of ``jobs``."""
+        timeout, counted from now. Calls come back in the order of ``jobs``.
+
+        Each call gets a ``semsearch.shard`` span, opened here and ended when
+        the router has its answer or stops waiting, so the span shows what
+        the request waited for; a local shard's stage spans nest under it."""
+        tracer = trace.get_tracer(TRACER_NAME)
         started = time.perf_counter()
         context = otel_context.get_current()
-        futures = [
-            (shard, self._pool.submit(self._call, shard, job, started, context))
-            for shard, job in jobs
-        ]
+        pending = []
+        for shard, job in jobs:
+            span = tracer.start_span(
+                "semsearch.shard",
+                context=context,
+                attributes={
+                    "semsearch.shard": shard.name,
+                    "semsearch.shard.kind": shard.kind,
+                    "semsearch.shard.op": op,
+                },
+            )
+            in_span = trace.set_span_in_context(span, context)
+            future = self._pool.submit(self._call, shard, job, started, in_span)
+            pending.append((shard, span, future))
         calls = []
-        for shard, future in futures:
+        for shard, span, future in pending:
             limit = timeout(shard)
             remaining = max(0.0, started + limit - time.perf_counter())
             try:
-                calls.append(future.result(timeout=remaining))
+                call = future.result(timeout=remaining)
             except FutureTimeout:
                 # The call keeps its thread until it returns; only the wait ends.
-                calls.append(
-                    ShardCall(
-                        shard.name,
-                        "timeout",
-                        _ms(started),
-                        error=f"no answer within {limit:g}s",
-                    )
+                call = ShardCall(
+                    shard.name,
+                    "timeout",
+                    _ms(started),
+                    error=f"no answer within {limit:g}s",
                 )
+            self._record(op, call, span)
+            calls.append(call)
         return calls
 
     def _call(
@@ -446,13 +472,22 @@ class ShardRouter:
         token = otel_context.attach(context)
         try:
             value = job()
-        except httpx.TimeoutException as exc:
-            return ShardCall(shard.name, "timeout", _ms(started), error=_describe(exc))
         except Exception as exc:
-            return ShardCall(shard.name, "error", _ms(started), error=_describe(exc))
+            trace.get_current_span().record_exception(exc)
+            status = "timeout" if isinstance(exc, httpx.TimeoutException) else "error"
+            return ShardCall(shard.name, status, _ms(started), error=_describe(exc))
         finally:
             otel_context.detach(token)
         return ShardCall(shard.name, "ok", _ms(started), value=value)
+
+    @staticmethod
+    def _record(op: str, call: ShardCall, span: trace.Span) -> None:
+        SHARD_REQUESTS.labels(shard=call.shard, op=op, status=call.status).inc()
+        SHARD_SECONDS.labels(shard=call.shard, op=op).observe(call.ms / 1000)
+        span.set_attribute("semsearch.shard.status", call.status)
+        if not call.ok:
+            span.set_status(trace.StatusCode.ERROR, call.error)
+        span.end()
 
     def search(self, query: str, params: SearchParams | None = None) -> ShardedResult:
         params = params or SearchParams()
@@ -465,12 +500,18 @@ class ShardRouter:
         depth = search_depth(params)
         with stages.stage("fanout"):
             calls = self._fan_out(
+                "search",
                 [(s, partial(s.retrieve, query, params, depth)) for s in self.shards],
                 lambda shard: shard.timeout_s,
             )
         answered = [call for call in calls if call.ok]
         if len(answered) < self.min_shards:
+            SHARDED_SEARCHES.labels(outcome="failed").inc()
             raise ShardsUnavailable(calls, self.min_shards)
+        partial_result = len(answered) < len(self.shards)
+        SHARDED_SEARCHES.labels(
+            outcome="partial" if partial_result else "complete"
+        ).inc()
         names = ("bm25", "vector") if params.mode == "hybrid" else (params.mode,)
         with stages.stage("merge"):
             lists = {
@@ -495,7 +536,7 @@ class ShardRouter:
             hits=hits[params.offset : params.offset + params.k],
             timings_ms=stages.timings_ms,
             shards=calls,
-            partial=len(answered) < len(self.shards),
+            partial=partial_result,
         )
 
     def info(self) -> dict:

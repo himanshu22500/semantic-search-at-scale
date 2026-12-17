@@ -7,6 +7,11 @@ inside ``Stages.stage(name)``, which does three things at once:
 - observes it in the ``semsearch_stage_seconds{stage=...}`` histogram;
 - opens an OpenTelemetry span ``semsearch.<stage>`` under the request's span.
 
+A router (``router.py``) also opens a ``semsearch.shard`` span for every call
+to a shard and counts each call in ``semsearch_shard_requests_total``, labelled
+by shard and outcome. A remote shard receives the trace context in a
+``traceparent`` header, so its spans join the router's trace.
+
 Tracing costs nothing until ``configure_tracing`` installs a provider: the
 OpenTelemetry API hands out non-recording spans by default.
 """
@@ -73,6 +78,25 @@ RATE_LIMITED = Counter(
 )
 INDEX_ROWS = Gauge(
     "semsearch_index_rows", "Rows in each index of the served collection.", ["index"]
+)
+# Sharded search. Shard names come from the shard map, so the label values are
+# bounded by configuration, not by clients.
+SHARD_REQUESTS = Counter(
+    "semsearch_shard_requests_total",
+    "Calls from the router to each shard, by operation and outcome.",
+    ["shard", "op", "status"],
+)
+SHARD_SECONDS = Histogram(
+    "semsearch_shard_request_seconds",
+    "Time from the router's call to a shard's answer, or to giving up on it.",
+    ["shard", "op"],
+    buckets=_BUCKETS,
+)
+SHARDED_SEARCHES = Counter(
+    "semsearch_sharded_searches_total",
+    "Routed searches: complete (every shard answered), partial (enough shards "
+    "answered) or failed (too few did).",
+    ["outcome"],
 )
 
 

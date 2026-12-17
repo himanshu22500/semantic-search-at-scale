@@ -5,6 +5,12 @@ from __future__ import annotations
 
 import pytest
 from corpus import write_corpus
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 
 from semsearch import bm25, vector_index
 from semsearch.collection import Collection
@@ -27,6 +33,20 @@ def _offline(monkeypatch, tmp_path_factory):
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+@pytest.fixture
+def spans(monkeypatch):
+    """Spans go to an in-memory exporter through a local provider (the global
+    provider is left alone: it can only be set once per process)."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(
+        trace, "get_tracer", lambda name, *a, **kw: provider.get_tracer(name, *a, **kw)
+    )
+    yield exporter, provider.get_tracer("tests")
+    provider.shutdown()
 
 
 @pytest.fixture

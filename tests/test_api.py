@@ -494,6 +494,24 @@ def test_request_id_is_echoed_or_generated(client):
         assert re.fullmatch(r"[0-9a-f]{32}", echoed.headers["X-Request-ID"])
 
 
+def test_a_traceparent_header_makes_the_request_span_a_child(engine, spans):
+    exporter, _ = spans
+    trace_id, parent_id = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
+    with TestClient(create_app(engine, make_settings())) as client:
+        client.post(
+            "/api/retrieve",
+            json={"q": QUERY, "mode": "bm25"},
+            headers={"traceparent": f"00-{trace_id}-{parent_id}-01"},
+        )
+        client.get("/healthz")
+    server = [s for s in exporter.get_finished_spans() if s.kind.name == "SERVER"]
+    joined, alone = server
+    assert joined.name == "POST /api/retrieve"
+    assert format(joined.context.trace_id, "032x") == trace_id
+    assert format(joined.parent.span_id, "016x") == parent_id
+    assert alone.parent is None  # no header: a new trace, as before
+
+
 def test_access_log_is_one_json_line_per_request(engine, capsys):
     with TestClient(create_app(engine, make_settings())) as client:
         capsys.readouterr()

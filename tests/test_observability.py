@@ -10,11 +10,6 @@ from pathlib import Path
 
 import pytest
 from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
-    InMemorySpanExporter,
-)
 from opentelemetry.trace import StatusCode
 from prometheus_client import REGISTRY
 
@@ -30,20 +25,6 @@ from semsearch.search import SearchParams
 
 def sample(name: str, **labels: str) -> float:
     return REGISTRY.get_sample_value(name, labels) or 0.0
-
-
-@pytest.fixture
-def spans(monkeypatch):
-    """Stage spans go to an in-memory exporter through a local provider (the
-    global provider is left alone: it can only be set once per process)."""
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    monkeypatch.setattr(
-        trace, "get_tracer", lambda name, *a, **kw: provider.get_tracer(name, *a, **kw)
-    )
-    yield exporter, provider.get_tracer("tests")
-    provider.shutdown()
 
 
 # --- JSON logs ------------------------------------------------------------------ #
