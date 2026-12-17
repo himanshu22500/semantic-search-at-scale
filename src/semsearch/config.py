@@ -78,6 +78,10 @@ class Settings(BaseSettings):
 
     # API server.
     collection: str = "msmarco-100k"
+    # Sharded search: a shard map (a TOML file, or comma-separated collection
+    # names and http(s) URLs). Set, `semsearch serve` routes queries across the
+    # shards instead of serving `collection`.
+    shards: str | None = None
     host: str = "127.0.0.1"
     port: int = Field(8000, ge=1, le=65535)
     # Auth: API keys accepted in `X-API-Key` or `Authorization: Bearer`.
@@ -113,6 +117,14 @@ class Settings(BaseSettings):
 
                 return json.loads(value)
             return [v.strip() for v in value.split(",") if v.strip()]
+        return value
+
+    @field_validator("shards", mode="before")
+    @classmethod
+    def _no_shards(cls, value):
+        """An empty value means one collection, not a shard map named ``""``."""
+        if isinstance(value, str) and not value.strip():
+            return None
         return value
 
     @field_validator("embed_backend", "query_embed_backend")

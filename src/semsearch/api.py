@@ -10,6 +10,11 @@
   Prometheus metrics, without auth, for the orchestrator and the scraper.
 - ``GET /``: the search UI.
 
+Given a shard map (``semsearch serve --shards``, ``SEMSEARCH_SHARDS``), the
+app is a router instead (``router.py``): searches fan out to every shard and
+come back merged, with a ``shards`` report and a ``partial`` flag; writes go to
+the shard that owns each document; ``/api/retrieve`` is not served.
+
 Searches run on worker threads (tantivy, LanceDB and the models all block), at
 most ``search_workers`` at a time and within ``request_timeout_s``, so a burst
 of slow queries can neither stall the event loop nor pile up threads.
@@ -54,6 +59,13 @@ from semsearch.observability import (
     TRACER_NAME,
     configure_logging,
     configure_tracing,
+)
+from semsearch.router import (
+    ShardRouter,
+    ShardsUnavailable,
+    ShardWriteError,
+    load_shard_map,
+    open_router,
 )
 from semsearch.search import SearchEngine, SearchParams, open_engine
 from semsearch.security import (
@@ -187,6 +199,21 @@ def _engine_from_env(settings: Settings) -> SearchEngine:
     )
 
 
+def _shard_spec(settings: Settings) -> str | None:
+    """The shard map ``semsearch serve`` asked for, if any. An empty
+    ``SEMSEARCH_SHARDS`` in the environment means one collection, whatever
+    the settings say (``serve --collection`` sets it so)."""
+    value = os.environ.get("SEMSEARCH_SHARDS")
+    if value is None:
+        return settings.shards
+    return value.strip() or None
+
+
+def _router_from_env(settings: Settings, spec: str) -> ShardRouter:
+    rerank = os.environ.get("SEMSEARCH_SERVE_RERANK", "1") != "0"
+    return open_router(load_shard_map(spec), settings=settings, rerank=rerank)
+
+
 def _record_index_rows(engine: SearchEngine) -> None:
     INDEX_ROWS.labels(index="bm25").set(engine.bm25.searcher.num_docs)
     if engine.vector is not None:
@@ -258,6 +285,16 @@ async def _engine(request: Request) -> SearchEngine:
 
 
 Engine = Annotated[SearchEngine, Depends(_engine)]
+
+
+async def _router(request: Request) -> ShardRouter:
+    router = request.app.state.router
+    if router is None:
+        raise HTTPException(503, "the shard router is not loaded")
+    return router
+
+
+Router = Annotated[ShardRouter, Depends(_router)]
 
 
 # --- handlers -----------------------------------------------------------------
@@ -386,6 +423,111 @@ async def _write(
             raise HTTPException(400, str(exc)) from exc
 
 
+async def _search_sharded(
+    request: Request, router: ShardRouter, req: SearchRequest
+) -> dict:
+    _check_capabilities(req, router.reranker, router.vectors)
+    params = _search_params(req, request.app.state.settings)
+    try:
+        result = await _run_search(request, router.search, req.q, params)
+    except ShardsUnavailable as exc:
+        # Fewer shards answered than the shard map requires: the results
+        # would miss too much of the corpus to return.
+        raise HTTPException(503, exc.to_dict()) from None
+    return {
+        **_search_response(req, router.name, result.hits),
+        **result.to_dict(),
+    }
+
+
+async def _write_sharded(
+    request: Request, update: Callable[..., dict], *args: Any
+) -> dict:
+    """One routed write at a time; each shard refreshes after its part."""
+    async with request.app.state.write_lock:
+        try:
+            return await anyio.to_thread.run_sync(update, *args)
+        except ShardWriteError as exc:
+            raise HTTPException(502, exc.to_dict()) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+def _collection_routes(api: APIRouter) -> None:
+    """The API over one collection."""
+
+    @api.get("/search")
+    async def search_get(
+        req: Annotated[SearchRequest, Query()], engine: Engine, request: Request
+    ) -> dict:
+        return await _search(request, engine, req)
+
+    @api.post("/search")
+    async def search_post(req: SearchRequest, engine: Engine, request: Request) -> dict:
+        return await _search(request, engine, req)
+
+    @api.post("/retrieve")
+    async def retrieve(req: RetrieveRequest, engine: Engine, request: Request) -> dict:
+        return await _retrieve(request, engine, req)
+
+    @api.get("/collection")
+    def collection(engine: Engine) -> dict:
+        return engine.collection.info()
+
+    @api.post("/documents")
+    async def upsert(
+        body: UpsertRequest, engine: Engine, request: Request, _: Admin
+    ) -> dict:
+        documents = [doc.model_dump() for doc in body.documents]
+        return await _write(
+            request,
+            engine,
+            upsert_documents,
+            engine.collection,
+            documents,
+            engine.embedder,
+        )
+
+    @api.post("/documents/delete")
+    async def delete(
+        body: DeleteRequest, engine: Engine, request: Request, _: Admin
+    ) -> dict:
+        return await _write(
+            request, engine, delete_documents, engine.collection, body.doc_ids
+        )
+
+
+def _sharded_routes(api: APIRouter) -> None:
+    """The API of a shard router: the same paths, routed across the shards."""
+
+    @api.get("/search")
+    async def search_get(
+        req: Annotated[SearchRequest, Query()], router: Router, request: Request
+    ) -> dict:
+        return await _search_sharded(request, router, req)
+
+    @api.post("/search")
+    async def search_post(req: SearchRequest, router: Router, request: Request) -> dict:
+        return await _search_sharded(request, router, req)
+
+    @api.get("/collection")
+    def collection(router: Router) -> dict:
+        return router.info()
+
+    @api.post("/documents")
+    async def upsert(
+        body: UpsertRequest, router: Router, request: Request, _: Admin
+    ) -> dict:
+        documents = [doc.model_dump() for doc in body.documents]
+        return await _write_sharded(request, router.upsert, documents)
+
+    @api.post("/documents/delete")
+    async def delete(
+        body: DeleteRequest, router: Router, request: Request, _: Admin
+    ) -> dict:
+        return await _write_sharded(request, router.delete, body.doc_ids)
+
+
 def _ui_page() -> tuple[bytes, str]:
     """The search UI and a Content-Security-Policy that allows exactly its own
     inline script and style (by hash), and network calls to this origin."""
@@ -509,42 +651,64 @@ class AccessLogMiddleware:
 
 
 def create_app(
-    engine: SearchEngine | None = None, settings: Settings | None = None
+    engine: SearchEngine | None = None,
+    settings: Settings | None = None,
+    *,
+    router: ShardRouter | None = None,
 ) -> FastAPI:
-    """The app. Pass an ``engine`` (tests, embedding); otherwise one is opened
-    at start-up from the settings and closed at shutdown."""
+    """The app. Pass an ``engine`` or a shard ``router`` (tests, embedding);
+    otherwise one is opened at start-up from the settings and closed at
+    shutdown: a router when a shard map is set, else an engine."""
     settings = settings or get_settings()
     configure_logging(settings.log_level, settings.log_json)
     configure_tracing(settings.trace_exporter)
     keys = APIKeys(settings.api_keys, settings.admin_api_keys)
+    spec = _shard_spec(settings) if engine is None and router is None else None
+    sharded = router is not None or spec is not None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        owned = app.state.engine is None
-        if owned:
-            app.state.engine = _engine_from_env(settings)
-        engine = app.state.engine
-        _record_index_rows(engine)
+        state = app.state
+        owned = state.engine is None and state.router is None
+        if owned and sharded:
+            state.router = _router_from_env(settings, str(spec))
+        elif owned:
+            state.engine = _engine_from_env(settings)
+        if state.engine is not None:
+            _record_index_rows(state.engine)
         if not keys.enabled:
             log.warning(
                 "no API keys configured: /api is open to anyone who can reach "
                 "this port (set SEMSEARCH_API_KEYS)"
             )
-        app.state.ready = True
-        log.info(
-            "ready",
-            extra={
-                "collection": engine.collection.name,
-                "rerank": engine.reranker is not None,
-            },
-        )
+        state.ready = True
+        if sharded:
+            log.info(
+                "ready",
+                extra={
+                    "collection": state.router.name,
+                    "rerank": state.router.reranker is not None,
+                    "shards": [shard.name for shard in state.router.shards],
+                },
+            )
+        else:
+            log.info(
+                "ready",
+                extra={
+                    "collection": state.engine.collection.name,
+                    "rerank": state.engine.reranker is not None,
+                },
+            )
         try:
             yield
         finally:
-            app.state.ready = False
-            if owned:
-                app.state.engine.close()
-                app.state.engine = None
+            state.ready = False
+            if owned and sharded:
+                state.router.close()
+                state.router = None
+            elif owned:
+                state.engine.close()
+                state.engine = None
 
     app = FastAPI(
         title="semantic-search-at-scale",
@@ -553,6 +717,7 @@ def create_app(
     )
     app.state.settings = settings
     app.state.engine = engine
+    app.state.router = router
     app.state.ready = False
     app.state.keys = keys
     app.state.rate_limiter = RateLimiter(
@@ -562,47 +727,10 @@ def create_app(
     app.state.write_lock = anyio.Lock()
 
     api = APIRouter(prefix="/api", dependencies=[Depends(_caller)])
-
-    @api.get("/search")
-    async def search_get(
-        req: Annotated[SearchRequest, Query()], engine: Engine, request: Request
-    ) -> dict:
-        return await _search(request, engine, req)
-
-    @api.post("/search")
-    async def search_post(req: SearchRequest, engine: Engine, request: Request) -> dict:
-        return await _search(request, engine, req)
-
-    @api.post("/retrieve")
-    async def retrieve(req: RetrieveRequest, engine: Engine, request: Request) -> dict:
-        return await _retrieve(request, engine, req)
-
-    @api.get("/collection")
-    def collection(engine: Engine) -> dict:
-        return engine.collection.info()
-
-    @api.post("/documents")
-    async def upsert(
-        body: UpsertRequest, engine: Engine, request: Request, _: Admin
-    ) -> dict:
-        documents = [doc.model_dump() for doc in body.documents]
-        return await _write(
-            request,
-            engine,
-            upsert_documents,
-            engine.collection,
-            documents,
-            engine.embedder,
-        )
-
-    @api.post("/documents/delete")
-    async def delete(
-        body: DeleteRequest, engine: Engine, request: Request, _: Admin
-    ) -> dict:
-        return await _write(
-            request, engine, delete_documents, engine.collection, body.doc_ids
-        )
-
+    if sharded:
+        _sharded_routes(api)
+    else:
+        _collection_routes(api)
     app.include_router(api)
 
     @app.get("/healthz", include_in_schema=False)
@@ -612,6 +740,19 @@ def create_app(
     @app.get("/readyz", include_in_schema=False)
     async def readyz(request: Request) -> JSONResponse:
         state = request.app.state
+        if sharded:
+            if not state.ready or state.router is None:
+                return JSONResponse({"status": "unavailable"}, status_code=503)
+            # Ready once the router is up; a remote shard that is down shows
+            # in each search's `shards` report and in the shard metrics.
+            return JSONResponse(
+                {
+                    "status": "ready",
+                    "collection": state.router.name,
+                    "rerank": state.router.reranker is not None,
+                    "shards": len(state.router.shards),
+                }
+            )
         engine = state.engine
         if not state.ready or engine is None or not _indexes_open(engine):
             return JSONResponse({"status": "unavailable"}, status_code=503)

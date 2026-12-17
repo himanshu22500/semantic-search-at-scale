@@ -266,9 +266,24 @@ def info(name: str) -> None:
     typer.echo(json.dumps(_collection(name).info(), indent=2, default=str))
 
 
+SHARDS_HELP = "shard map: a TOML file, or comma-separated collections and http(s) URLs"
+
+
+def _shard_map(spec: str):
+    from semsearch.router import load_shard_map
+
+    try:
+        return load_shard_map(spec)
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc), param_hint="--shards") from None
+
+
 @app.command()
 def serve(
     collection: str | None = typer.Option(None, help="collection to serve"),
+    shards: str | None = typer.Option(
+        None, help=SHARDS_HELP + "; serve as a router over the shards"
+    ),
     host: str | None = typer.Option(None),
     port: int | None = typer.Option(None),
     rerank: bool = typer.Option(True, help="load the cross-encoder at start-up"),
@@ -280,7 +295,15 @@ def serve(
     import uvicorn
 
     settings = get_settings()
+    if collection and shards:
+        raise typer.BadParameter("pass --collection or --shards, not both")
+    # An explicit --collection serves that collection even when
+    # SEMSEARCH_SHARDS is set; the app reads both from the environment.
+    spec = "" if collection else (shards or settings.shards or "")
+    if spec:
+        _shard_map(spec)  # a bad map fails here, before the server starts
     os.environ["SEMSEARCH_COLLECTION"] = collection or settings.collection
+    os.environ["SEMSEARCH_SHARDS"] = spec
     os.environ["SEMSEARCH_SERVE_RERANK"] = "1" if rerank else "0"
     uvicorn.run(
         "semsearch.api:create_app",

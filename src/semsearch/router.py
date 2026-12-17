@@ -153,14 +153,7 @@ def load_shard_map(spec: str | Path) -> ShardMap:
         return ShardMap.model_validate(data)
     entries = [entry.strip() for entry in text.split(",") if entry.strip()]
     return ShardMap.model_validate(
-        {
-            "shards": [
-                {"url": e}
-                if e.startswith(("http://", "https://"))
-                else {"collection": e}
-                for e in entries
-            ]
-        }
+        {"shards": [{"url": e} if "://" in e else {"collection": e} for e in entries]}
     )
 
 
