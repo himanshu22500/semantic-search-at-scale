@@ -17,6 +17,10 @@ A shard is a collection opened in this process (``LocalShard``) or another
 5. fuses (RRF), reranks, groups by document and pages exactly as
    ``SearchEngine.search`` does for one collection.
 
+Writes go to the shard that owns each document (``sharding.shard_for``):
+``upsert`` and ``delete`` split their documents by owner and write to those
+shards in parallel.
+
 Why the per-retriever lists are merged, rather than each shard's fused list:
 ``docs/decisions.md``.
 """
@@ -63,11 +67,15 @@ from semsearch.search import (
     rerank_hits,
     search_depth,
 )
-from semsearch.sharding import check_position
+from semsearch.sharding import check_position, shard_for
+from semsearch.updates import delete_documents, upsert_documents
 
 DEFAULT_TIMEOUT_S = 2.0
 DEFAULT_WRITE_TIMEOUT_S = 60.0
 MAX_SHARDS = 256
+# Documents per write request to a remote shard: its API takes at most 1,000.
+REMOTE_WRITE_BATCH = 1000
+DOCUMENT_FIELDS = ("doc_id", "title", "text", "source")
 
 
 # --- the shard map ------------------------------------------------------------------ #
@@ -167,6 +175,10 @@ class Shard(Protocol):
 
     def retrieve(self, query: str, params: SearchParams, depth: int) -> Retrieval: ...
 
+    def upsert(self, docs: list[dict]) -> dict: ...
+
+    def delete(self, doc_ids: list[str]) -> dict: ...
+
     def describe(self) -> dict: ...
 
     def close(self) -> None: ...
@@ -196,6 +208,16 @@ class LocalShard:
             for hit in hits:
                 hit.shard = self.name
         return retrieval
+
+    def upsert(self, docs: list[dict]) -> dict:
+        result = upsert_documents(self.engine.collection, docs, self.engine.embedder)
+        self.engine.refresh()
+        return result
+
+    def delete(self, doc_ids: list[str]) -> dict:
+        result = delete_documents(self.engine.collection, doc_ids)
+        self.engine.refresh()
+        return result
 
     def describe(self) -> dict:
         return {
@@ -267,6 +289,29 @@ class RemoteShard:
         }
         return Retrieval(lists=lists, timings_ms=dict(data.get("timings_ms") or {}))
 
+    def _write(self, path: str, field: str, items: list) -> dict:
+        """POST ``items`` in batches the shard's API accepts; the shard's key
+        must be an admin key there."""
+        results = [
+            self._post(
+                path,
+                {field: items[start : start + REMOTE_WRITE_BATCH]},
+                self.write_timeout_s,
+            )
+            for start in range(0, len(items), REMOTE_WRITE_BATCH)
+        ]
+        return sum_results(results)
+
+    def upsert(self, docs: list[dict]) -> dict:
+        documents = [
+            {key: doc[key] for key in DOCUMENT_FIELDS if doc.get(key) is not None}
+            for doc in docs
+        ]
+        return self._write("/api/documents", "documents", documents)
+
+    def delete(self, doc_ids: list[str]) -> dict:
+        return self._write("/api/documents/delete", "doc_ids", doc_ids)
+
     def describe(self) -> dict:
         return {
             "name": self.name,
@@ -290,6 +335,21 @@ class ShardHTTPError(RuntimeError):
             pass
         super().__init__(f"HTTP {response.status_code}: {detail}")
         self.status_code = response.status_code
+
+
+def sum_results(results: Sequence[dict]) -> dict:
+    """Write results added up: counts are summed; ``seconds`` is the longest,
+    because the writes ran side by side."""
+    total: dict[str, Any] = {}
+    for result in results:
+        for key, value in result.items():
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                continue
+            if key == "seconds":
+                total[key] = max(total.get(key, 0), value)
+            else:
+                total[key] = total.get(key, 0) + value
+    return total
 
 
 def hit_from_dict(data: dict, shard: str) -> Hit:
@@ -351,6 +411,23 @@ class ShardedResult(SearchResult):
             "partial": self.partial,
             "shards": [call.to_dict() for call in self.shards],
         }
+
+
+class ShardWriteError(RuntimeError):
+    """A write failed on at least one shard. Other shards may have applied
+    their part: upserts and deletes are idempotent, so retry the request."""
+
+    def __init__(self, op: str, calls: list[ShardCall]) -> None:
+        failed = sum(not call.ok for call in calls)
+        super().__init__(
+            f"{op} failed on {failed} of {len(calls)} shards; the other shards "
+            "applied their part, and retrying the whole request is safe"
+        )
+        self.op = op
+        self.calls = calls
+
+    def to_dict(self) -> dict:
+        return {"message": str(self), "shards": [c.to_dict() for c in self.calls]}
 
 
 class ShardsUnavailable(RuntimeError):
@@ -538,6 +615,41 @@ class ShardRouter:
             shards=calls,
             partial=partial_result,
         )
+
+    def owner(self, doc_id: str) -> Shard:
+        """The shard that holds ``doc_id``."""
+        return self.shards[shard_for(doc_id, len(self.shards))]
+
+    def _write(self, op: str, groups: dict[int, list], method: str) -> dict:
+        jobs = [
+            (self.shards[i], partial(getattr(self.shards[i], method), groups[i]))
+            for i in sorted(groups)
+        ]
+        calls = self._fan_out(op, jobs, lambda shard: shard.write_timeout_s)
+        if not all(call.ok for call in calls):
+            raise ShardWriteError(op, calls)
+        return {
+            **sum_results([call.value for call in calls]),
+            "shards": {call.shard: call.value for call in calls},
+        }
+
+    def upsert(self, docs: Sequence[dict]) -> dict:
+        """Upsert each document on the shard that owns its ``doc_id``; shards
+        are written in parallel. Returns the summed counts and each shard's."""
+        groups: dict[int, list[dict]] = {}
+        for doc in docs:
+            doc_id = str(doc.get("doc_id") or "").strip()
+            if not doc_id:
+                raise ValueError("every document needs a doc_id")
+            groups.setdefault(shard_for(doc_id, len(self.shards)), []).append(doc)
+        return self._write("upsert", groups, "upsert")
+
+    def delete(self, doc_ids: Sequence[str]) -> dict:
+        """Delete each document from the shard that owns it."""
+        groups: dict[int, list[str]] = {}
+        for doc_id in dict.fromkeys(str(d) for d in doc_ids if str(d).strip()):
+            groups.setdefault(shard_for(doc_id, len(self.shards)), []).append(doc_id)
+        return self._write("delete", groups, "delete")
 
     def info(self) -> dict:
         return {

@@ -27,8 +27,10 @@ from semsearch.router import (
     ShardMap,
     ShardRouter,
     ShardsUnavailable,
+    ShardWriteError,
     load_shard_map,
     open_router,
+    sum_results,
 )
 from semsearch.search import SearchEngine, SearchParams
 from semsearch.sharding import shard_for
@@ -570,6 +572,179 @@ def test_a_real_shard_server_answers_the_router(
             search(refused)
         assert caught.value.calls[0].error == "HTTP 401: invalid API key"
     engine.close()
+
+
+# --- writes go to the shard that owns the document --------------------------------- #
+
+NEW_DOCS = [
+    {"doc_id": f"n{i}", "title": f"Note {i}", "text": f"quokka marsupial note {i}"}
+    for i in range(6)
+]
+
+
+def stored_ids(shard: LocalShard) -> set[str]:
+    rows = shard.engine.vector.table.to_arrow().column("doc_id").to_pylist()
+    return set(rows)
+
+
+def test_upserts_land_on_the_owning_shard(router):
+    owners = {d["doc_id"]: owner(d["doc_id"]) for d in NEW_DOCS}
+    assert set(owners.values()) == set(SHARD_NAMES)  # both shards get some
+    result = router.upsert(NEW_DOCS)
+    assert result["upserted"] == 6 and result["chunks_added"] == 6
+    assert set(result["shards"]) == set(SHARD_NAMES)
+    for name, part in result["shards"].items():
+        assert part["upserted"] == sum(1 for o in owners.values() if o == name)
+    for shard in router.shards:
+        mine = {d for d, o in owners.items() if o == shard.name}
+        assert stored_ids(shard) & set(owners) == mine
+    # searchable at once, from the owning shard
+    hits = search(router, "quokka marsupial", mode="bm25", k=10).hits
+    assert {h.doc_id for h in hits} == set(owners)
+    assert all(h.shard == owners[h.doc_id] for h in hits)
+    again = router.upsert(NEW_DOCS)
+    assert (again["upserted"], again["unchanged"]) == (0, 6)
+
+
+def test_an_upsert_touches_only_the_shards_it_needs(router):
+    doc = NEW_DOCS[0]
+    result = router.upsert([doc])
+    assert list(result["shards"]) == [owner(doc["doc_id"])]
+    assert router.owner(doc["doc_id"]).name == owner(doc["doc_id"])
+
+
+def test_an_edited_document_is_replaced_on_its_shard(router):
+    router.upsert([{"doc_id": "d6", "text": "Espresso, now about tea leaves."}])
+    (hit,) = search(
+        router, "tea leaves", mode="bm25", filters=Filters(doc_id=["d6"])
+    ).hits
+    assert hit.shard == owner("d6") and "tea" in hit.text
+    assert search(router, "finely ground", mode="bm25").hits == []
+
+
+def test_deletes_go_to_the_owning_shard(router):
+    router.upsert(NEW_DOCS)
+    result = router.delete(["n0", "d6", "d3", "no-such-doc", "n0", " "])
+    assert (result["deleted_docs"], result["missing_docs"]) == (3, 1)
+    owners = {d: owner(d) for d in ("n0", "d6", "d3", "no-such-doc")}
+    assert set(result["shards"]) == set(owners.values())
+    for name, part in result["shards"].items():
+        assert part["deleted_docs"] + part["missing_docs"] == sum(
+            1 for o in owners.values() if o == name
+        )
+    found = {h.doc_id for h in search(router, "espresso quokka note", k=50).hits}
+    assert not found & {"n0", "d6", "d3"}
+    assert "n1" in found
+
+
+def test_an_upsert_needs_doc_ids(router):
+    with pytest.raises(ValueError, match="doc_id"):
+        router.upsert([{"doc_id": " ", "text": "x"}])
+
+
+def test_a_failed_shard_write_is_reported(local_shards, monkeypatch):
+    def fail(docs):
+        raise RuntimeError("disk full")
+
+    failing = local_shards[shard_for("n0", 2)]
+    monkeypatch.setattr(failing, "upsert", fail)
+    router = ShardRouter(local_shards)
+    before = sample(
+        "semsearch_shard_requests_total",
+        shard=failing.name,
+        op="upsert",
+        status="error",
+    )
+    try:
+        with pytest.raises(ShardWriteError) as caught:
+            router.upsert(NEW_DOCS)
+    finally:
+        router.close()
+    error = caught.value
+    assert "upsert failed on 1 of 2 shards" in str(error)
+    statuses = {c.shard: (c.status, c.error) for c in error.calls}
+    assert statuses[failing.name] == ("error", "disk full")
+    body = error.to_dict()
+    ok = [s for s in body["shards"] if s["status"] == "ok"]
+    assert len(ok) == 1 and ok[0]["result"]["upserted"] > 0
+    assert (
+        sample(
+            "semsearch_shard_requests_total",
+            shard=failing.name,
+            op="upsert",
+            status="error",
+        )
+        == before + 1
+    )
+
+
+def test_remote_writes_carry_only_the_owned_documents():
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(
+            (request.url.host, request.url.path, request.headers["X-API-Key"], body)
+        )
+        if request.url.path == "/api/documents":
+            return httpx.Response(
+                200, json={"upserted": len(body["documents"]), "seconds": 0.5}
+            )
+        return httpx.Response(
+            200, json={"deleted_docs": len(body["doc_ids"]), "seconds": 0.25}
+        )
+
+    shards = [
+        RemoteShard(
+            f"s{i}",
+            f"http://s{i}.test",
+            api_key=f"admin-{i}",
+            transport=httpx.MockTransport(handler),
+        )
+        for i in range(2)
+    ]
+    router = ShardRouter(shards)
+    try:
+        docs = [d | {"lang": "en"} for d in NEW_DOCS]  # extra keys are not sent
+        result = router.upsert(docs)
+        deleted = router.delete(["n0", "n1", "n2"])
+    finally:
+        router.close()
+    assert result["upserted"] == 6 and result["seconds"] == 0.5
+    assert deleted["deleted_docs"] == 3
+    for host, path, key, body in seen:
+        index = int(host[1])
+        assert key == f"admin-{index}"
+        if path == "/api/documents":
+            assert all(shard_for(d["doc_id"], 2) == index for d in body["documents"])
+            assert all(set(d) == {"doc_id", "title", "text"} for d in body["documents"])
+        else:
+            assert path == "/api/documents/delete"
+            assert all(shard_for(d, 2) == index for d in body["doc_ids"])
+
+
+def test_remote_writes_are_batched(monkeypatch):
+    monkeypatch.setattr("semsearch.router.REMOTE_WRITE_BATCH", 2)
+    sizes = []
+
+    def handler(request):
+        sizes.append(len(json.loads(request.content)["doc_ids"]))
+        return httpx.Response(200, json={"deleted_docs": sizes[-1], "missing_docs": 0})
+
+    shard = RemoteShard("s0", "http://s0.test", transport=httpx.MockTransport(handler))
+    assert shard.delete(["a", "b", "c", "d", "e"]) == {
+        "deleted_docs": 5,
+        "missing_docs": 0,
+    }
+    assert sizes == [2, 2, 1]
+    shard.close()
+
+
+def test_sum_results():
+    assert sum_results(
+        [{"upserted": 2, "seconds": 0.5, "ok": True}, {"upserted": 1, "seconds": 0.7}]
+    ) == {"upserted": 3, "seconds": 0.7}
+    assert sum_results([]) == {}
 
 
 # --- the shard map ------------------------------------------------------------------ #
