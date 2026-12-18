@@ -248,3 +248,102 @@ def test_a_bad_shard_option_fails_before_any_work(tiny, data_dir, cli_env):
     assert result.exit_code != 0
     assert "0 <= i < N" in result.output
     assert not (data_dir / "collections" / "tiny-shard-2-of-2").exists()
+
+
+# --- the CLI over a shard map ----------------------------------------------------- #
+
+SHARDS = "tiny-shard-0-of-2,tiny-shard-1-of-2"
+
+
+@pytest.fixture
+def shard_env(shard_collections, cli_env):
+    return cli_env | {"SEMSEARCH_RERANK_BACKEND": "overlap"}
+
+
+def test_search_with_shards(shard_env):
+    from semsearch.cli import app
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        ["search", "--shards", SHARDS, "espresso coffee pressure", "--json"],
+        env=shard_env,
+    )
+    assert result.exit_code == 0, result.output
+    body = json.loads(result.output)
+    assert body["partial"] is False
+    assert [s["name"] for s in body["shards"]] == SHARDS.split(",")
+    assert body["hits"][0]["doc_id"] == "d6"
+    assert all(
+        h["shard"] == SHARDS.split(",")[shard_for(h["doc_id"], 2)] for h in body["hits"]
+    )
+
+    text = runner.invoke(
+        app,
+        ["search", "--shards", SHARDS, "espresso", "--mode", "bm25", "--rerank"],
+        env=shard_env,
+    )
+    assert text.exit_code == 0, text.output
+    assert " tiny-shard-0-of-2 [d6] " in text.output
+    assert "shard tiny-shard-1-of-2: ok in " in text.output
+    assert "partial" not in text.output
+
+
+def test_search_with_shards_takes_only_the_query(shard_env):
+    from semsearch.cli import app
+
+    result = CliRunner().invoke(
+        app, ["search", "tiny", "espresso", "--shards", SHARDS], env=shard_env
+    )
+    assert result.exit_code != 0
+    assert "pass only the query" in result.output
+    missing = CliRunner().invoke(app, ["search", "tiny"], env=shard_env)
+    assert missing.exit_code != 0
+    assert "pass a collection name and the query" in missing.output
+
+
+def test_search_fails_when_too_few_shards_answer(shard_env, monkeypatch):
+    from semsearch.cli import app
+
+    def fail(self, *args):
+        raise RuntimeError("index files missing")
+
+    monkeypatch.setattr("semsearch.router.LocalShard.retrieve", fail)
+    result = CliRunner().invoke(
+        app, ["search", "--shards", SHARDS, "espresso"], env=shard_env
+    )
+    assert result.exit_code == 1
+    assert "0 of 2 shards answered" in result.output
+
+
+def test_upsert_and_delete_with_shards(shard_env, tmp_path):
+    from semsearch.cli import app
+
+    docs = tmp_path / "docs.jsonl"
+    docs.write_text(
+        "\n".join(
+            json.dumps({"doc_id": f"n{i}", "text": f"quokka marsupial {i}"})
+            for i in range(5)
+        )
+    )
+    runner = CliRunner()
+    upserted = runner.invoke(
+        app, ["upsert", "--shards", SHARDS, str(docs), "--batch", "2"], env=shard_env
+    )
+    assert upserted.exit_code == 0, upserted.output
+    assert json.loads(upserted.output)["upserted"] == 5
+    for index, name in enumerate(SHARDS.split(",")):
+        found = runner.invoke(
+            app,
+            ["search", name, "quokka marsupial", "--mode", "bm25", "--json"],
+            env=shard_env,
+        )
+        hits = {h["doc_id"] for h in json.loads(found.output)["hits"]}
+        assert hits == {f"n{i}" for i in range(5) if shard_for(f"n{i}", 2) == index}
+
+    deleted = runner.invoke(
+        app, ["delete", "--shards", SHARDS, "n0", "n1", "nope"], env=shard_env
+    )
+    assert deleted.exit_code == 0, deleted.output
+    assert json.loads(deleted.output)["deleted_docs"] == 2
+    assert json.loads(deleted.output)["missing_docs"] == 1

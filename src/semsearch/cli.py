@@ -31,6 +31,18 @@ def _collection(name: str) -> Collection:
 SHARD_HELP = "i/N: work on shard i (0-based) of N, the collection <name>-shard-i-of-N"
 
 
+SHARDS_HELP = "shard map: a TOML file, or comma-separated collections and http(s) URLs"
+
+
+def _shard_map(spec: str):
+    from semsearch.router import load_shard_map
+
+    try:
+        return load_shard_map(spec)
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc), param_hint="--shards") from None
+
+
 def _shard_name(name: str, shard: str | None) -> str:
     """The collection a ``--shard i/N`` option names."""
     if not shard:
@@ -213,10 +225,22 @@ def build(
     )
 
 
+def _with_shards(name: str | None, rest: str | None, shards: str | None, what: str):
+    """With ``--shards`` there is no collection name, so the first positional
+    argument is the ``what`` (the query, the file)."""
+    if shards:
+        if rest is not None:
+            raise typer.BadParameter(f"with --shards, pass only the {what}")
+        return None, name
+    if name is None or rest is None:
+        raise typer.BadParameter(f"pass a collection name and the {what}")
+    return name, rest
+
+
 @app.command()
 def search(
-    name: str,
-    query: str,
+    name: str = typer.Argument(..., help="collection (with --shards: the query)"),
+    query: str | None = typer.Argument(None, help="the query"),
     mode: str = typer.Option("hybrid", help="bm25 | vector | hybrid"),
     k: int = typer.Option(10),
     rerank: bool = typer.Option(False, help="cross-encoder rerank of the top 50"),
@@ -225,57 +249,73 @@ def search(
     max_words: int | None = typer.Option(None),
     rewrite: bool = typer.Option(False, help="rewrite the query with Claude first"),
     as_json: bool = typer.Option(False, "--json"),
+    shards: str | None = typer.Option(
+        None, help=SHARDS_HELP + "; search every shard and merge the results"
+    ),
 ) -> None:
-    """Search a collection from the terminal."""
+    """Search a collection, or every shard of a sharded one, from the terminal."""
     from semsearch.filters import Filters
+    from semsearch.router import ShardsUnavailable, open_router
     from semsearch.search import SearchParams, open_engine
 
+    collection, text = _with_shards(name, query, shards, "query")
+    query = str(text)
     settings = get_settings()
     if rewrite:
         from semsearch.llm.rewrite import rewrite_query
 
         query = rewrite_query(query, settings=settings)
         typer.echo(f"rewritten: {query}", err=True)
-    engine = open_engine(_collection(name), rerank=rerank, with_vectors=mode != "bm25")
-    result = engine.search(
-        query,
-        SearchParams(
-            k=k,
-            mode=mode,
-            rerank=rerank,
-            filters=Filters(source=source, min_words=min_words, max_words=max_words),
-            candidates=settings.candidates,
-            rerank_depth=settings.rerank_depth,
-            rrf_k=settings.rrf_k,
-            nprobes=settings.nprobes,
-            refine_factor=settings.refine_factor,
-        ),
+    vectors = mode != "bm25"
+    engine = (
+        open_router(_shard_map(shards), rerank=rerank, with_vectors=vectors)
+        if shards
+        else open_engine(
+            _collection(str(collection)), rerank=rerank, with_vectors=vectors
+        )
     )
+    try:
+        result = engine.search(
+            query,
+            SearchParams(
+                k=k,
+                mode=mode,
+                rerank=rerank,
+                filters=Filters(
+                    source=source, min_words=min_words, max_words=max_words
+                ),
+                candidates=settings.candidates,
+                rerank_depth=settings.rerank_depth,
+                rrf_k=settings.rrf_k,
+                nprobes=settings.nprobes,
+                refine_factor=settings.refine_factor,
+            ),
+        )
+    except ShardsUnavailable as exc:
+        typer.echo(json.dumps(exc.to_dict(), indent=2), err=True)
+        raise typer.Exit(1) from None
+    finally:
+        engine.close()
     if as_json:
         typer.echo(json.dumps(result.to_dict(), indent=2))
         return
     for i, hit in enumerate(result.hits, start=1):
         text = hit.text if len(hit.text) < 160 else hit.text[:157] + "..."
-        typer.echo(f"{i:>2}. [{hit.doc_id}] {hit.score:.4f} {hit.ranks}\n    {text}")
+        where = f"{hit.shard} " if hit.shard else ""
+        typer.echo(
+            f"{i:>2}. {where}[{hit.doc_id}] {hit.score:.4f} {hit.ranks}\n    {text}"
+        )
     typer.echo(f"timings (ms): {result.timings_ms}")
+    for call in getattr(result, "shards", []):
+        typer.echo(f"shard {call.shard}: {call.status} in {call.ms:g} ms")
+    if getattr(result, "partial", False):
+        typer.echo("partial results: not every shard answered")
 
 
 @app.command()
 def info(name: str) -> None:
     """Show what's been downloaded, embedded and indexed for a collection."""
     typer.echo(json.dumps(_collection(name).info(), indent=2, default=str))
-
-
-SHARDS_HELP = "shard map: a TOML file, or comma-separated collections and http(s) URLs"
-
-
-def _shard_map(spec: str):
-    from semsearch.router import load_shard_map
-
-    try:
-        return load_shard_map(spec)
-    except (OSError, ValueError) as exc:
-        raise typer.BadParameter(str(exc), param_hint="--shards") from None
 
 
 @app.command()
@@ -328,24 +368,52 @@ def _read_docs(path: Path) -> list[dict]:
     return docs
 
 
+def _routed_write(shards: str, write) -> None:
+    """Run a write through a router over the shard map; print the totals."""
+    from semsearch.router import ShardWriteError, open_router
+
+    router = open_router(_shard_map(shards))
+    try:
+        typer.echo(json.dumps(write(router)))
+    except ShardWriteError as exc:
+        typer.echo(json.dumps(exc.to_dict(), indent=2), err=True)
+        raise typer.Exit(1) from None
+    finally:
+        router.close()
+
+
 @app.command()
 def upsert(
-    name: str,
-    path: Path = typer.Argument(..., help="JSONL: doc_id, text, title?, source?"),
+    name: str = typer.Argument(..., help="collection (with --shards: the JSONL file)"),
+    path: Path | None = typer.Argument(
+        None, help="JSONL: doc_id, text, title?, source?"
+    ),
     batch: int = typer.Option(1000, help="documents per write"),
+    shards: str | None = typer.Option(
+        None, help=SHARDS_HELP + "; each document goes to the shard that owns it"
+    ),
 ) -> None:
     """Insert or replace documents in a built collection (idempotent)."""
+    from semsearch.router import sum_results
     from semsearch.search import open_engine
     from semsearch.updates import upsert_documents
 
-    collection = _collection(name)
-    engine = open_engine(collection)
-    docs = _read_docs(path)
-    totals: dict[str, float] = {}
-    for start in range(0, len(docs), batch):
-        result = upsert_documents(
-            collection, docs[start : start + batch], engine.embedder
+    collection, file = _with_shards(
+        name, None if path is None else str(path), shards, "JSONL file"
+    )
+    docs = _read_docs(Path(str(file)))
+    batches = [docs[start : start + batch] for start in range(0, len(docs), batch)]
+    if shards:
+        _routed_write(
+            shards,
+            lambda router: sum_results([router.upsert(part) for part in batches]),
         )
+        return
+    target = _collection(str(collection))
+    engine = open_engine(target)
+    totals: dict[str, float] = {}
+    for part in batches:
+        result = upsert_documents(target, part, engine.embedder)
         for key, value in result.items():
             totals[key] = totals.get(key, 0) + value
     typer.echo(json.dumps(totals))
@@ -353,16 +421,28 @@ def upsert(
 
 @app.command()
 def delete(
-    name: str,
+    name: str | None = typer.Argument(
+        None, help="collection (with --shards: the first doc id)"
+    ),
     doc_ids: list[str] = typer.Argument(None, help="doc ids to delete"),
     from_file: Path | None = typer.Option(None, help="file with one doc id per line"),
+    shards: str | None = typer.Option(
+        None, help=SHARDS_HELP + "; each document is deleted from its own shard"
+    ),
 ) -> None:
     """Delete documents (every chunk of them) from a built collection."""
+    from semsearch.router import sum_results
     from semsearch.updates import delete_documents
 
     ids = list(doc_ids or [])
     if from_file:
         ids += [line.strip() for line in from_file.read_text().splitlines()]
+    if shards:
+        ids = ([name] if name else []) + ids
+        _routed_write(shards, lambda router: sum_results([router.delete(ids)]))
+        return
+    if name is None:
+        raise typer.BadParameter("pass the collection name")
     typer.echo(json.dumps(delete_documents(_collection(name), ids)))
 
 
