@@ -59,13 +59,19 @@ See the benchmark tables in the README and the files in `benchmarks/results/`.
 - **Optional LLM steps:** query rewriting (`semsearch search --rewrite`) and
   LLM-as-judge, through a locked-down provider interface over the headless
   Claude Code CLI.
+- **Sharding:** one query fanned out across shard collections, in-process or
+  remote over HTTP (`semsearch serve --shards`, `semsearch search --shards`),
+  with each retriever's lists merged by score and then fused by RRF; documents
+  routed by a jump hash of `doc_id` for the split (`--shard i/N`) and for
+  upserts and deletes; per-shard timeouts, a minimum number of shards, partial
+  results, per-shard metrics and spans.
 
 ## Next useful work
 
 **Scale out**
 
-- Sharding: one query fanned out across several collections or machines, with
-  the results merged by RRF.
+- Resharding: move documents when the number of shards changes, instead of
+  rebuilding the shards.
 - Read replicas that pick up the writer's updates without a restart (reopen
   the indexes when the manifests change).
 - Prometheus multiprocess mode, so `semsearch serve --workers N` reports

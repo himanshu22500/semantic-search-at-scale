@@ -57,6 +57,17 @@ uv run semsearch ingest msmarco-2m --reuse-from msmarco-1m
 uv run semsearch index msmarco-2m
 ```
 
+Split a corpus into shards by `doc_id` and search them all at once, from the
+terminal or through a router that serves the same API
+([`docs/operations.md`](docs/operations.md#sharded-search)):
+
+```bash
+uv run semsearch build msmarco-100k --shard 0/2   # collection msmarco-100k-shard-0-of-2
+uv run semsearch build msmarco-100k --shard 1/2
+uv run semsearch search --shards msmarco-100k-shard-0-of-2,msmarco-100k-shard-1-of-2 "vitamin d"
+uv run semsearch serve --shards shards.toml       # local collections and remote `semsearch serve`s
+```
+
 With Docker (CPU image, non-root, no PyTorch):
 
 ```bash
@@ -74,6 +85,7 @@ docker compose --profile observability up -d           # + Prometheus and Jaeger
 | **Keyword index** | tantivy BM25 with English stemming. User text is never parsed as query syntax. |
 | **Hybrid retrieval** | BM25 and ANN run in parallel, fused by reciprocal rank fusion (k = 60); optional cross-encoder rerank (`ms-marco-MiniLM-L-6-v2`); filters (`source`, `doc_id`, word-count range) pushed down into both indexes; pagination; document-level grouping. |
 | **Updates** | Idempotent upserts (per-chunk content hashes; unchanged chunks keep their vectors), deletes, a versioned index schema, and `semsearch reindex` to migrate and rebuild. |
+| **Sharding** | One query fanned out to N shard collections, in-process or remote over HTTP, and merged into one ranking: each retriever's lists merged by score, then fused, reranked and paged as for one collection. Documents routed to shards by a jump hash of `doc_id`, for the split (`--shard i/N`) and for every upsert and delete. Per-shard timeouts, a minimum number of shards, partial results marked, per-shard status, timings, metrics and spans. |
 | **API** | FastAPI: API-key auth (admin keys for writes), a token-bucket rate limiter, CORS, body-size and parameter limits, timeouts with a bounded worker pool, `/healthz` and `/readyz`, graceful shutdown, JSON access logs with request ids. |
 | **Observability** | Prometheus metrics (`/metrics`: per-stage and per-route latency histograms, request counts, rate-limit rejections), OpenTelemetry spans per stage (embed → ann → bm25 → fuse → rerank), exportable over OTLP. |
 | **Benchmarks** | Ingestion throughput, BEIR nDCG@10 / recall@100 for BM25, vector, hybrid and hybrid + rerank, ANN recall@10 against exact brute force across an index-parameter sweep, and HTTP load tests at several concurrency levels. |
@@ -266,6 +278,9 @@ The full log with alternatives considered is in
 - **Embedded, on-disk indexes.** LanceDB and tantivy are libraries reading files.
   There is no database server to run, and memory stays small.
 - **Fusion by rank.** RRF needs no per-corpus score calibration.
+- **Shards merge before they fuse.** Each shard returns its BM25 and vector
+  lists; the router merges each across shards by score, then fuses and
+  reranks once, so a sharded search ranks like one collection.
 - **Filters inside the retrievers.** A selective filter still returns a full
   page.
 - **The vector table is the system of record.** BM25 is derived from it, and the
@@ -284,8 +299,9 @@ The full log with alternatives considered is in
 
 ## Roadmap
 
-See [`ROADMAP.md`](ROADMAP.md). Next: sharding and read replicas, a learned
-sparse retriever (SPLADE) as a third signal, streaming ingestion, query caching.
+See [`ROADMAP.md`](ROADMAP.md). Next: read replicas that follow the writer, a
+learned sparse retriever (SPLADE) as a third signal, streaming ingestion, query
+caching.
 
 ## Licence
 

@@ -247,6 +247,25 @@ scripts/load_bench.sh msmarco-1m                     # label, concurrency, durat
 LABEL=msmarco-1m-threads4 SEMSEARCH_QUERY_THREADS=4 scripts/load_bench.sh msmarco-1m
 ```
 
+**Sharded against one collection.** Build the same corpus as N shards, then
+run the load test against a router over them with `SHARDS`, under a label of
+its own. The router takes the queries from the unsplit collection, so both runs
+send the same queries:
+
+```bash
+uv run semsearch build msmarco-1m --shard 0/2
+uv run semsearch build msmarco-1m --shard 1/2
+scripts/load_bench.sh msmarco-1m msmarco-1m "1,8,32" 20
+SHARDS=msmarco-1m-shard-0-of-2,msmarco-1m-shard-1-of-2 \
+    scripts/load_bench.sh msmarco-1m msmarco-1m-sharded-2 "1,8,32" 20
+```
+
+With local shards the router and every shard share one machine, so this
+measures the cost of the fan-out and the merge, not the gain from more
+machines. For that, serve the shards on their own machines and list their
+URLs in a shard map. A router response's `shards[].ms` and the `fanout` stage
+in `timings_ms` show the time spent waiting for the shards.
+
 **LLM-as-judge** (needs the `claude` CLI, signed in):
 
 ```bash

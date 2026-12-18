@@ -61,6 +61,8 @@ Every test is offline: no network, no model downloads, no secrets, no real
 | Need | Use |
 |---|---|
 | A searchable collection | The `indexed` and `engine` fixtures (`tests/conftest.py`): a tiny corpus, chunked, embedded with `HashEmbedder` and indexed in `tmp_path`. |
+| A sharded corpus | The `shard_collections` fixture: the tiny corpus split by `doc_id` into two shard collections, each built like `indexed`. Remote shards: `httpx.MockTransport`, or a `TestClient` of a shard's app (`tests/test_router.py`). |
+| Spans | The `spans` fixture: an in-memory OpenTelemetry exporter. |
 | An embedder | `HashEmbedder(64)`: feature hashing, no model, deterministic. |
 | A reranker | `OverlapReranker`: word overlap, no model. |
 | HTTP | `httpx.MockTransport`; `FakeHub` in `tests/test_datasets.py` serves files with range requests. |

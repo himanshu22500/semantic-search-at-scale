@@ -10,6 +10,7 @@ search service. The design behind it is in [`architecture.md`](architecture.md).
 - [Endpoints](#endpoints)
 - [Security](#security)
 - [Scaling](#scaling)
+- [Sharded search](#sharded-search)
 - [Reindex and migrations](#reindex-and-migrations)
 - [Incremental updates](#incremental-updates)
 - [Resuming a killed ingestion job](#resuming-a-killed-ingestion-job)
@@ -106,7 +107,8 @@ uv run semsearch build scifact           # download + ingest + index
 uv run semsearch serve --collection scifact
 ```
 
-`semsearch serve` options: `--collection`, `--host`, `--port`,
+`semsearch serve` options: `--collection`, `--shards` (run as a router over a
+shard map instead; see [Sharded search](#sharded-search)), `--host`, `--port`,
 `--rerank/--no-rerank` (load the cross-encoder at start-up; default on) and
 `--workers` (default 1). It binds `SEMSEARCH_HOST:SEMSEARCH_PORT`
 (`127.0.0.1:8000` by default).
@@ -148,6 +150,7 @@ The settings that matter most in production:
 |---|---|---|
 | `SEMSEARCH_DATA_DIR` | `data` | Corpora, shards and indexes (`/data` in the image). |
 | `SEMSEARCH_COLLECTION` | `msmarco-100k` | Collection that `semsearch serve` loads. |
+| `SEMSEARCH_SHARDS` | empty | A shard map (TOML file, or comma-separated collections and URLs). Set, `semsearch serve` runs a router over the shards instead of serving `SEMSEARCH_COLLECTION`; `--collection` on the command line overrides it. |
 | `SEMSEARCH_HOST`, `SEMSEARCH_PORT` | `127.0.0.1`, `8000` | Bind address. |
 | `SEMSEARCH_API_KEYS` | empty | Keys allowed to call `/api`. Empty, with no admin keys either, means auth is off. |
 | `SEMSEARCH_ADMIN_API_KEYS` | empty | Keys that may also upsert and delete. Empty means writes are disabled. |
@@ -179,6 +182,7 @@ Standard variables the service also reads: `OTEL_EXPORTER_OTLP_ENDPOINT`
 | Endpoint | Auth | Purpose |
 |---|---|---|
 | `GET /api/search`, `POST /api/search` | API key | One search. Same fields as a query string or a JSON body. |
+| `POST /api/retrieve` | API key | Each retriever's ranked chunks, unfused: what a shard returns to a router. Not served by a router. |
 | `GET /api/collection` | API key | The served collection's manifests (`semsearch info`). |
 | `POST /api/documents` | admin key | Upsert up to 1,000 documents: `{"documents": [{"doc_id", "text", "title", "source"}]}`. |
 | `POST /api/documents/delete` | admin key | Delete up to 1,000 documents: `{"doc_ids": [...]}`. |
@@ -195,6 +199,20 @@ two per-request overrides of the server settings: `candidates` (10-1000) and
 `hits`, `timings_ms`, and `next_offset` (null on the last page). With
 `rerank=true`, a query pages through the top `SEMSEARCH_RERANK_DEPTH` fused
 chunks in cross-encoder order, and no further.
+
+`POST /api/retrieve` takes `q`, `mode`, `depth` (1-2000 chunks per retriever),
+the same filters and `nprobes`, and returns `lists` (`{"bm25": [...],
+"vector": [...]}`, each ranked by its retriever's raw score) and
+`timings_ms`. A router calls it on every remote shard.
+
+On a router (`semsearch serve --shards`) the endpoints are the same, without
+`/api/retrieve`. A search response also has `partial` (true when some shards
+did not answer) and `shards`: for every shard, its `name`, `status` (`ok`,
+`timeout` or `error`), `ms` from the router's call to the answer, its own
+`timings_ms` when it answered and the `error` when it did not. Each hit names
+its `shard`; `chunk_id` is numbered per shard. `GET /api/collection` lists the
+shards. Document writes go to the shards that own the documents, and the
+response adds each shard's counts under `shards`.
 
 FastAPI also serves its default `/docs`, `/redoc` and `/openapi.json`, without
 auth.
@@ -357,13 +375,121 @@ its counters. Prometheus' multiprocess mode (`PROMETHEUS_MULTIPROC_DIR` and a
 does not set it up. Run one worker per process or container, scale with
 replicas, and scrape each replica as its own target.
 
-### Sharding by collection
+### Sharding
 
-A collection is a self-contained directory, and one API process serves one
-collection (`SEMSEARCH_COLLECTION`). To split a corpus, build it as several
-collections (by source, tenant or time range), serve each from its own
-processes, and route at the proxy. The service does not fan a query out across
-collections and merge the results.
+When one collection outgrows one machine, or one process, split it into
+shards: see [Sharded search](#sharded-search). Read replicas (above) add
+query capacity over the same data; shards split the data itself.
+
+## Sharded search
+
+A sharded corpus is N ordinary collections, each holding the documents whose
+`doc_id` hashes to it, and a router that sends every query to all of them and
+merges the answers into one ranking. Why the merge works the way it does is in
+[`decisions.md`](decisions.md).
+
+### 1. Build the shards
+
+Each shard is built from the full corpus by `--shard i/N` (0-based) on
+`build`, `ingest` or `index`, on whichever machine will serve it:
+
+```bash
+uv run semsearch build msmarco-1m --shard 0/4    # collection msmarco-1m-shard-0-of-4
+uv run semsearch build msmarco-1m --shard 1/4    # here, or on another machine
+uv run semsearch build msmarco-1m --shard 2/4
+uv run semsearch build msmarco-1m --shard 3/4
+```
+
+The split streams `corpus.parquet` of the source collection, keeps the
+documents of shard `i`, and writes them to `<name>-shard-<i>-of-<N>/`, with a
+`shard.json` that records the source, `i`, `N` and the routing function. It is
+skipped when done already (`ingest --force` redoes it). An empty `source`
+field becomes the source collection's name, as it would without sharding.
+`semsearch info <shard>` shows `shard.json`.
+
+A document's shard depends on N. Changing N moves documents between shards,
+and there is no resharding tool: build the new shards from the corpus and
+switch the router over.
+
+### 2. Write a shard map
+
+A TOML file listing the shards in order, shard 0 first:
+
+```toml
+name = "msmarco-1m"       # the collection name in responses; default: the file name
+min_shards = 3            # shards that must answer a search; default: all of them
+timeout_s = 2.0           # per-shard search timeout, seconds (default 2.0)
+write_timeout_s = 60.0    # per-shard upsert/delete timeout, seconds (default 60.0)
+
+[[shards]]                # shard 0: a collection opened in the router's process
+collection = "msmarco-1m-shard-0-of-4"
+
+[[shards]]                # shard 1: another `semsearch serve`
+name = "shard-1"          # default: the collection name, or shard-<position>
+url = "http://10.0.0.11:8000"
+api_key_env = "SEMSEARCH_SHARD1_KEY"   # the variable that holds its API key
+timeout_s = 1.5           # overrides the default above
+
+# ... shards 2 and 3
+```
+
+Keys never go in the file: `api_key_env` names an environment variable of the
+router process. Unknown fields are errors. A local shard built with `--shard`
+must sit at its own position; the router refuses to start otherwise.
+
+For a quick check, `--shards` and `SEMSEARCH_SHARDS` also take an inline list
+of collections and URLs, with the defaults above and no keys:
+`--shards msmarco-1m-shard-0-of-2,http://10.0.0.11:8000`.
+
+### 3. Serve
+
+Each remote shard is a plain `semsearch serve --collection <shard>`. The router
+is `semsearch serve --shards <map>` (or `SEMSEARCH_SHARDS`):
+
+```bash
+# on 10.0.0.11: only the router calls it
+SEMSEARCH_API_KEYS=<router key> SEMSEARCH_RATE_LIMIT_RPS=0 SEMSEARCH_HOST=0.0.0.0 \
+    uv run semsearch serve --collection msmarco-1m-shard-1-of-4 --no-rerank
+
+# the router
+SEMSEARCH_SHARD1_KEY=<router key> uv run semsearch serve --shards shards.toml
+```
+
+From the terminal, `semsearch search --shards shards.toml "query"` runs the
+same router in-process, once.
+
+- **The query path.** The router asks every shard, in parallel, for its BM25
+  and vector lists (`POST /api/retrieve`, or in-process for a local shard),
+  each `max(offset + k, candidates)` deep (at least `rerank_depth` with
+  rerank), with the request's filters and `nprobes`. It merges each list
+  across shards by raw score, fuses with RRF, reranks once and pages. The
+  shards need no reranker; the router loads it. Local shards share one query
+  embedder.
+- **Timeouts.** Each shard gets its own `timeout_s`, counted from the moment
+  the router sends the query. Keep the shard timeouts well under the router's
+  `SEMSEARCH_REQUEST_TIMEOUT_S`, which bounds the whole request. A local shard
+  that times out keeps its thread until its search returns.
+- **Partial results.** If at least `min_shards` shards answer, the response
+  carries what they returned, with `"partial": true` when any shard is
+  missing. With fewer, the request fails with 503 and a `detail` that lists
+  every shard's status. Callers that cannot use partial results should check
+  `partial`; leaving `min_shards` unset makes every shard required.
+- **Writes.** `POST /api/documents` and `/api/documents/delete` on the router
+  (and `semsearch upsert --shards`, `semsearch delete --shards`) send each
+  document to the shard that owns its `doc_id`, writing the shards in
+  parallel. The router's key for a remote shard must be an admin key there.
+  If a shard fails, the router answers 502 with every shard's status; the
+  other shards have applied their part. Writes are idempotent, so retry the
+  whole request.
+- **Auth and limits.** The router authenticates and rate-limits clients.
+  Shards see one client, the router: turn their rate limiter off
+  (`SEMSEARCH_RATE_LIMIT_RPS=0`) and keep them reachable from the router only.
+- **Readiness.** The router's `/readyz` answers once its own process is up
+  (`"shards": N`); it does not probe remote shards. A shard that is down shows
+  in every response's `shards` report and in `semsearch_shard_requests_total`.
+- **Workers.** The router has a thread pool of `SEMSEARCH_SEARCH_WORKERS`
+  times the number of shards, so every concurrent search can reach every shard
+  at once.
 
 ## Reindex and migrations
 
@@ -526,10 +652,13 @@ anything older.
 |---|---|---|---|
 | `semsearch_http_requests_total` | counter | `route`, `method`, `status` | Requests, labelled by route template (`/api/search`), never the raw path; unmatched routes are `other`. |
 | `semsearch_http_request_seconds` | histogram | `route`, `method` | Request latency. |
-| `semsearch_stage_seconds` | histogram | `stage` | Time per query stage: `embed`, `ann`, `bm25`, `fuse`, `rerank`. |
+| `semsearch_stage_seconds` | histogram | `stage` | Time per query stage: `embed`, `ann`, `bm25`, `fuse`, `rerank`; on a router also `fanout` (waiting for the shards) and `merge`. |
 | `semsearch_searches_total` | counter | `mode`, `rerank` | Searches by mode. |
 | `semsearch_rate_limited_total` | counter | | Requests refused with 429. |
-| `semsearch_index_rows` | gauge | `index` (`bm25`, `vector`) | Rows in each index of the served collection; set at start-up and after each write. |
+| `semsearch_index_rows` | gauge | `index` (`bm25`, `vector`) | Rows in each index of the served collection; set at start-up and after each write. Not set by a router. |
+| `semsearch_shard_requests_total` | counter | `shard`, `op` (`search`, `upsert`, `delete`), `status` (`ok`, `timeout`, `error`) | A router's calls to each shard. |
+| `semsearch_shard_request_seconds` | histogram | `shard`, `op` | Time from a router's call to the shard's answer, or to the timeout. |
+| `semsearch_sharded_searches_total` | counter | `outcome` (`complete`, `partial`, `failed`) | A router's searches: every shard answered, enough did, or too few did (503). |
 
 The Prometheus client's default collectors are exported too (for example
 `process_resident_memory_bytes` on Linux).
@@ -564,7 +693,17 @@ groups:
       - alert: SemsearchIndexesDiffer      # BM25 and vector row counts should match
         expr: semsearch_index_rows{index="bm25"} != ignoring(index) semsearch_index_rows{index="vector"}
         for: 15m
+      - alert: SemsearchShardFailing       # router: a shard times out or fails
+        expr: sum by (shard) (rate(semsearch_shard_requests_total{op="search",status!="ok"}[5m])) > 0
+        for: 10m
+      - alert: SemsearchPartialResults     # router: searches missing shards, or refused
+        expr: sum(rate(semsearch_sharded_searches_total{outcome!="complete"}[5m])) > 0
+        for: 10m
 ```
+
+On a router, `histogram_quantile(0.95, sum by (le, shard)
+(rate(semsearch_shard_request_seconds_bucket{op="search"}[5m])))` shows which
+shard is slow.
 
 When `SemsearchSlowSearches` fires, break the latency down by stage:
 `histogram_quantile(0.95, sum by (le, stage) (rate(semsearch_stage_seconds_bucket[5m])))`.
@@ -593,6 +732,16 @@ Each request is a server span named `<METHOD> <route>` with
 including the BM25 span that runs on another thread. `SEMSEARCH_TRACE_EXPORTER=console`
 prints spans to stdout instead. With `none` (the default), tracing costs
 nothing.
+
+On a router, `semsearch.fanout` holds one `semsearch.shard` span per shard
+call, with `semsearch.shard`, `semsearch.shard.kind` (`local`, `remote`),
+`semsearch.shard.op` and `semsearch.shard.status`; it ends when the answer
+arrives or the router stops waiting, and is marked as an error on a timeout or
+a failure. A local shard's stages nest under its span. A remote shard receives
+the trace context in a W3C `traceparent` header: any request that carries one
+makes the server span a child of the caller's, so the shard's spans join the
+router's trace when both export to the same collector. Then come
+`semsearch.merge`, `semsearch.fuse` and `semsearch.rerank`.
 
 ## Logs
 
@@ -702,6 +851,8 @@ models.
 | Status | Meaning |
 |---|---|
 | 400 | `rerank=true` on a server started with `--no-rerank`, or a vector mode on a server without vector search. |
+| 502 | Router: a document write failed on at least one shard; `detail.shards` has every shard's status. Retry the whole request. |
+| 503 | Router: fewer shards answered than `min_shards`; `detail.shards` says which timed out or failed. Also uvicorn's answer beyond its concurrency cap. |
 | 401 | Missing or unknown API key. |
 | 403 | A write without an admin key, or writes disabled (no admin keys configured). |
 | 413 | Body larger than `SEMSEARCH_MAX_BODY_BYTES`. |

@@ -7,6 +7,75 @@ decision that replaces an old one gets its own entry; the old entry stays.
 The earliest entries record the design of the first release. They are
 listed in reverse order of the build.
 
+## 2026-12-18 — Sharded search: shards return per-retriever lists; the router merges them by score, then fuses
+
+**Context.** A collection is served by one process on one machine. To search a
+corpus split across several collections or machines, one query has to reach
+every shard, and the answers have to become one ranking with the same paging,
+grouping and rerank as a single collection. Every document also needs a fixed
+shard, so that updates and deletes find it.
+
+**Decision.**
+
+- **Routing.** `shard_for(doc_id, N) = jump_hash(blake2b_64(doc_id), N)`
+  (`sharding.py`). Splitting a corpus (`--shard i/N`) and every write through
+  the router use it. A split shard records its source, position and routing
+  in `shard.json`, and the router refuses a shard map that lists it in the
+  wrong place.
+- **Merge.** Each shard answers with its BM25 list and its vector list,
+  unfused (`SearchEngine.retrieve`, `POST /api/retrieve`), each as deep as one
+  collection would fetch: `max(offset + k, candidates)`, and at least
+  `rerank_depth` with rerank. The router merges each retriever's lists across
+  the shards by raw score, keeps the global top `depth`, then fuses them with
+  RRF, reranks once, groups by document and pages exactly as
+  `SearchEngine.search` does.
+- **Failures.** Each shard has its own timeout. A search needs `min_shards`
+  answers (default: every shard). With fewer it fails with HTTP 503; otherwise
+  it returns what it has, marked `partial`, with a status and timing for every
+  shard.
+
+**Why.**
+
+- Merging per-retriever lists reproduces the single-collection ranking. A
+  document lives on exactly one shard, so a retriever's global top `depth` is
+  inside the union of the shards' top `depth` lists. Cosine similarities come
+  from one model and compare across shards, so the merged vector list is the
+  list one collection would return; a test checks this against the unsplit
+  collection. BM25 scores use per-shard statistics (document frequencies,
+  average length). With hash routing every shard is a random sample of the
+  corpus, so those statistics approach the global ones as shards grow. This is
+  the same approximation as Elasticsearch's default `query_then_fetch`. On
+  very small shards the BM25 order can differ from one collection's.
+- RRF over each shard's fused list would rank by position within a shard: the
+  first hit of every shard would tie for first place, whether or not that
+  shard holds anything relevant, and the shards would interleave round-robin.
+  The shards' RRF scores are relative to each shard, so they can't be merged
+  either.
+- One rerank, in the router: the cross-encoder sees the same top
+  `rerank_depth` chunks as with one collection, and its cost does not grow
+  with the number of shards.
+- Jump consistent hashing needs no table to store or share, and when N grows
+  to N + 1 it moves only the documents the new shard takes, about 1/(N + 1)
+  of them; `hash % N` would move almost all. blake2b because Python's `hash()`
+  is salted per process.
+- `min_shards` defaults to every shard, so partial results are an explicit
+  choice of whoever writes the shard map; the `partial` flag and the shard
+  report make them visible to the caller.
+
+**Trade-offs.** Each shard sends two lists of `depth` chunks with their text
+instead of one page. Each remote shard embeds the query itself (local shards
+share one embedder). BM25 is approximate on small or skewed shards. Changing N
+re-routes documents, and there is no resharding tool: rebuild the shards. A
+write that fails on one shard may have succeeded on others; writes are
+idempotent, so the caller retries the whole request.
+
+**Alternatives considered.** RRF over the shards' fused lists, or a merge by
+their RRF scores (both above). Global BM25 statistics collected in a first
+round trip per query (a second round trip on every query). Each shard
+reranking its own top hits, merged by cross-encoder score (N times the model
+passes). Range or table-based routing (a table to keep consistent across
+machines). `hash % N` (moves almost every document when N changes).
+
 ## 2026-12-07 — Default ANN index: IVF_RQ, nprobes 80, refine 4; one ONNX thread per query
 
 **Context.** The first default (IVF_PQ, 48 sub-vectors, `nprobes = 20`,

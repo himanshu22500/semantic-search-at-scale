@@ -5,7 +5,8 @@
 - **The `semsearch` CLI** downloads corpora, embeds them and builds the indexes
   (offline work), and runs the benchmarks.
 - **`semsearch serve`** runs the FastAPI search API and the search UI over one
-  built collection.
+  built collection, or, given a shard map, as a router over several
+  ([Sharded search](#sharded-search)).
 
 Both indexes are embedded libraries that keep their data in files: LanceDB for
 vectors and tantivy for BM25. There is no database server to run. The API
@@ -52,9 +53,11 @@ flowchart LR
 | `vector_index.py` | The LanceDB table and its ANN index (`VectorIndex`). |
 | `bm25.py` | The tantivy index (`BM25Index`). |
 | `filters.py` | Metadata filters and their translation into each index's own query form. |
-| `fusion.py` | Reciprocal rank fusion. |
+| `fusion.py` | Reciprocal rank fusion, and the merge of one retriever's lists from several shards. |
 | `rerank.py` | The `Reranker` protocol and its cross-encoder backends. |
-| `search.py` | `SearchEngine`: the query path, stage by stage. |
+| `search.py` | `SearchEngine`: the query path, stage by stage; `retrieve` runs the retrieval stages alone. |
+| `sharding.py` | Routing a `doc_id` to its shard; splitting a corpus into shard collections. |
+| `router.py` | Sharded search: the shard map, local and remote shards, fan-out, the merge, routed writes. |
 | `updates.py` | Incremental upserts and deletes, and `reindex`. |
 | `api.py` | The HTTP API, the search UI and the request middleware. |
 | `security.py` | API keys, the token-bucket rate limiter, the request-body limit. |
@@ -75,9 +78,12 @@ data/collections/<name>/
   emb/shard-00000.npy ...          embeddings.json           (ingest: embed)
   lance/                           vector.json               (index: vector)
   bm25/                            bm25.json                 (index: bm25)
+  shard.json                       (only in a shard of another collection)
 ```
 
 - Chunk shard `i` and embedding shard `i` hold the same rows in the same order.
+  (These are the files of one collection. A *search shard*, below, is a whole
+  collection.)
   `chunk_id` is the global row number across shards.
 - `lance/` holds one LanceDB table, `chunks` (on disk: `lance/chunks.lance/`).
 - Each step writes its JSON manifest atomically (temporary file, then
@@ -212,6 +218,56 @@ Every hit carries `ranks` and `scores` from each stage that saw it, for example
 `{"bm25": 3, "vector": 1, "rerank": 2}`. They show why a result ranks where it
 does, and the search UI displays them.
 
+## Sharded search
+
+A corpus can be split by `doc_id` into N collections, the shards, and searched
+through a router that fans each query out to all of them. A shard is either a
+collection opened in the router's process or another `semsearch serve` reached
+over HTTP. The router serves the same API as a single collection.
+
+```mermaid
+flowchart LR
+    CL["Client"] --> RT["Router<br/>semsearch serve --shards"]
+    RT -->|"retrieve (in-process)"| S0[("Shard 0<br/>local collection")]
+    RT -->|"POST /api/retrieve"| S1[("Shard 1<br/>semsearch serve")]
+    RT -->|"POST /api/retrieve"| S2[("Shard 2<br/>semsearch serve")]
+    S0 --> MG["Merge each retriever's<br/>lists by score"]
+    S1 --> MG
+    S2 --> MG
+    MG --> FU["RRF fusion"] --> RR["Rerank (optional)"] --> PG["Group, page"]
+```
+
+**Routing.** `shard_for(doc_id, N)` is a jump consistent hash of a 64-bit
+blake2b digest of the `doc_id`. `--shard i/N` on `build`, `ingest` and `index`
+splits a collection's corpus by it into `<name>-shard-<i>-of-<N>`, and the
+router uses it to send each upsert and delete to the shard that owns the
+document. Every document lives on exactly one shard.
+
+**The query path on a router.**
+
+| Stage | What happens |
+|---|---|
+| `fanout` | Every shard gets the query, its filters and `nprobes`, in parallel, and returns its BM25 and vector lists unfused (`SearchEngine.retrieve`), each `depth` deep, the depth one collection would fetch. The router waits for each shard up to that shard's timeout. |
+| `merge` | Each retriever's lists from the shards that answered are merged by raw score (cosine similarity; BM25 score) and cut to `depth`, with ranks renumbered across shards. |
+| `fuse` | RRF over the merged lists (hybrid mode), as for one collection. Hits are matched by `(shard, chunk_id)`, since chunk ids are numbered per shard. |
+| `rerank` | Optional, once, in the router, over the top `rerank_depth` fused chunks. |
+
+Grouping by document and paging then work as for one collection. Because the
+vector list merged across shards is exactly one collection's list, vector
+results match an unsplit collection. BM25 scores use each shard's own
+statistics, which approach the global ones as shards grow.
+
+**Failure handling.** A shard that does not answer in time is a `timeout`; one
+that raises or answers with an error status is an `error`. If fewer than
+`min_shards` shards answered (default: all), the search fails (HTTP 503).
+Otherwise the result is built from the shards that answered and marked
+`partial`. Every response lists each shard's status and timing. Each shard
+call is counted in `semsearch_shard_requests_total` and traced as a
+`semsearch.shard` span.
+
+The decision and the alternatives are in [`decisions.md`](decisions.md); how
+to run it is in [`operations.md`](operations.md#sharded-search).
+
 ## Filters are pushed down into both indexes
 
 A filter (`source`, `doc_id`, `min_words`, `max_words`) is applied inside each
@@ -276,6 +332,7 @@ shards and drops every upsert and delete made since the build.
 | uvicorn concurrency cap | `cli.py` (`serve`) | `limit_concurrency = max(64, 16 × search_workers)`. Beyond it uvicorn answers 503 to any request. |
 | Single writer | `api.py` | An `anyio.Lock` lets one upsert or delete run at a time per process, on a worker thread. After the write, the engine refreshes both indexes, so the next search sees it. Searches keep running during a write and see the previous snapshot. |
 | Rate limiter | `security.py` | A token bucket per client, guarded by a lock. Per process. |
+| Shard fan-out pool | `router.py` | A router's `ThreadPoolExecutor` of `search_workers × shards` threads calls the shards in parallel. A call's timeout starts when it is queued; a timed-out call keeps its thread until it returns. |
 
 Across processes there is no coordination. A process sees writes made by
 another process only after it reopens the indexes (a restart). tantivy allows

@@ -104,6 +104,7 @@ GitHub Issue ─▶ claim it ─▶ branch + code + offline tests
 | `src/semsearch/text.py`, `ingest.py`, `embed.py` | Normalising, chunking, resumable embedding shards, embedding backends. |
 | `src/semsearch/vector_index.py`, `bm25.py` | LanceDB and tantivy indexes. |
 | `src/semsearch/filters.py`, `fusion.py`, `rerank.py`, `search.py`, `hits.py` | The query path. |
+| `src/semsearch/sharding.py`, `router.py` | Sharded search: `doc_id` routing, splitting a corpus, the shard map and the router. |
 | `src/semsearch/updates.py` | Upserts, deletes, `reindex`. |
 | `src/semsearch/api.py`, `security.py`, `static/index.html` | HTTP API, auth and limits, the search UI. |
 | `src/semsearch/observability.py`, `metrics.py` | Metrics, traces, logs; ranking metrics. |
