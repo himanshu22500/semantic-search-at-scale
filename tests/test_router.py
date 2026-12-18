@@ -661,7 +661,10 @@ def test_a_failed_shard_write_is_reported(local_shards, monkeypatch):
     finally:
         router.close()
     error = caught.value
-    assert "upsert failed on 1 of 2 shards" in str(error)
+    assert str(error) == (
+        "upsert failed on 1 of 2 shards; the shards that answered ok applied "
+        "their part, and retrying the whole request is safe"
+    )
     statuses = {c.shard: (c.status, c.error) for c in error.calls}
     assert statuses[failing.name] == ("error", "disk full")
     body = error.to_dict()
@@ -676,6 +679,20 @@ def test_a_failed_shard_write_is_reported(local_shards, monkeypatch):
         )
         == before + 1
     )
+
+
+def test_a_write_that_fails_everywhere_says_so(local_shards, monkeypatch):
+    def fail(doc_ids):
+        raise RuntimeError("read-only file system")
+
+    for shard in local_shards:
+        monkeypatch.setattr(shard, "delete", fail)
+    router = ShardRouter(local_shards)
+    try:
+        with pytest.raises(ShardWriteError, match="no shard applied its part"):
+            router.delete(["d1", "d3"])
+    finally:
+        router.close()
 
 
 def test_remote_writes_carry_only_the_owned_documents():

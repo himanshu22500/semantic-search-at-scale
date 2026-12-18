@@ -412,9 +412,14 @@ class ShardWriteError(RuntimeError):
 
     def __init__(self, op: str, calls: list[ShardCall]) -> None:
         failed = sum(not call.ok for call in calls)
+        applied = (
+            "no shard applied its part"
+            if failed == len(calls)
+            else "the shards that answered ok applied their part"
+        )
         super().__init__(
-            f"{op} failed on {failed} of {len(calls)} shards; the other shards "
-            "applied their part, and retrying the whole request is safe"
+            f"{op} failed on {failed} of {len(calls)} shards; {applied}, and "
+            "retrying the whole request is safe"
         )
         self.op = op
         self.calls = calls
