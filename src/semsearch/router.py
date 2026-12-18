@@ -41,7 +41,7 @@ from typing import Any, Protocol
 import httpx
 from opentelemetry import context as otel_context
 from opentelemetry import propagate, trace
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from semsearch.collection import Collection
 from semsearch.fusion import merge_by_score, rrf
@@ -146,15 +146,30 @@ def load_shard_map(spec: str | Path) -> ShardMap:
     rest), e.g. ``msmarco-1m-shard-0-of-2,http://10.0.0.2:8000``."""
     text = str(spec).strip()
     path = Path(text)
+    data: dict[str, Any]
     if path.suffix == ".toml" or path.is_file():
         with path.open("rb") as fh:
             data = tomllib.load(fh)
         data.setdefault("name", path.stem)
+    else:
+        entries = [entry.strip() for entry in text.split(",") if entry.strip()]
+        data = {
+            "shards": [{"url": e} if "://" in e else {"collection": e} for e in entries]
+        }
+    try:
         return ShardMap.model_validate(data)
-    entries = [entry.strip() for entry in text.split(",") if entry.strip()]
-    return ShardMap.model_validate(
-        {"shards": [{"url": e} if "://" in e else {"collection": e} for e in entries]}
-    )
+    except ValidationError as exc:
+        raise ValueError(f"invalid shard map: {_problems(exc)}") from None
+
+
+def _problems(exc: ValidationError) -> str:
+    """A validation error on one line: ``where: what`` for each problem."""
+    problems = []
+    for error in exc.errors(include_url=False):
+        where = ".".join(str(part) for part in error["loc"])
+        what = error["msg"].removeprefix("Value error, ")
+        problems.append(f"{where}: {what}" if where else what)
+    return "; ".join(problems)
 
 
 # --- shards ------------------------------------------------------------------------- #

@@ -844,6 +844,22 @@ def test_shard_map_validation(data, message):
         ShardMap.model_validate(data)
 
 
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        ("ftp://x", "invalid shard map: shards.0: shard url 'ftp://x' must start with"),
+        (" , ", "invalid shard map: shards: .*at least 1 item"),
+        ("a,a", "invalid shard map: shard names must be unique: a$"),
+    ],
+)
+def test_a_bad_shard_map_is_one_short_line(spec, message):
+    with pytest.raises(ValueError, match=message) as raised:
+        load_shard_map(spec)
+    assert type(raised.value) is ValueError
+    assert "\n" not in str(raised.value)
+    assert "pydantic" not in str(raised.value)
+
+
 def test_a_missing_shard_map_file_is_an_error(tmp_path):
     with pytest.raises(FileNotFoundError):
         load_shard_map(tmp_path / "missing.toml")

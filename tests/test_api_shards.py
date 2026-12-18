@@ -4,6 +4,7 @@ corpus split into two local shard collections."""
 from __future__ import annotations
 
 import logging
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -373,7 +374,7 @@ def test_serve_collection_overrides_the_shards_setting(serve_env):
     [
         (["--shards", "a,b", "--collection", "c"], "not both"),
         (["--shards", "missing.toml"], "missing.toml"),
-        (["--shards", "ftp://x"], "--shards"),
+        (["--shards", "ftp://x"], "'ftp://x'"),
     ],
 )
 def test_serve_refuses_a_bad_shard_map(serve_env, args, message):
@@ -381,5 +382,6 @@ def test_serve_refuses_a_bad_shard_map(serve_env, args, message):
 
     result = CliRunner().invoke(app, ["serve", *args])
     assert result.exit_code != 0
-    assert message in result.output
+    # Rich colours the error box when it detects CI; compare the plain text.
+    assert message in re.sub(r"\x1b\[[0-9;]*m", "", result.output)
     assert serve_env == []
